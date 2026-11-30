@@ -157,9 +157,10 @@ class AuthzenTest {
     }
 
     /**
-     * One case. The session store keeps tokens, not the sign-in, so a live
-     * session is decided as that sign-in. An ended session is dropped with
-     * {@link RelyingParty#removeSession} and denied without asking.
+     * One case through the library: {@link RelyingParty#decide}, or
+     * {@link RelyingParty#decideSession} for a live or an ended session, as
+     * the Rust reference's authzen_test. The session store keeps tokens, so a
+     * live session holds an ID token whose payload is the case's claims.
      */
     private static Decision decide(RelyingParty rp, JsonNode caze, int index) {
         RelyingParty.Login login = loginOf(caze);
@@ -167,10 +168,18 @@ class AuthzenTest {
         JsonNode session = caze.get("session");
         if (session == null || !session.isTextual()) return rp.decide(login, access);
         String id = "authzen-case-" + index;
-        rp.sessionStore().put(id, new SessionTokens(login.subject, "access-token", "Bearer", null, "id-token", System.currentTimeMillis() + 3_600_000L, "openid"));
+        rp.sessionStore().put(id, new SessionTokens(login.subject, "access-token", "Bearer", null, idTokenOf(login.claims),
+                System.currentTimeMillis() + 3_600_000L, "openid"));
         if ("ended".equals(session.asText())) rp.removeSession(id);
-        if (rp.sessionStore().get(id) == null) return Decision.deny("no signed-in session");
-        return rp.decide(login, access);
+        return rp.decideSession(id, access);
+    }
+
+    /** A compact JWS carrying the claims; decideSession reads its payload only. */
+    private static String idTokenOf(Map<String, Object> claims) {
+        Base64.Encoder b64 = Base64.getUrlEncoder().withoutPadding();
+        return b64.encodeToString("{\"alg\":\"ES256\"}".getBytes(StandardCharsets.UTF_8)) + "."
+                + b64.encodeToString(Jsons.write(claims).getBytes(StandardCharsets.UTF_8)) + "."
+                + b64.encodeToString(new byte[] {1});
     }
 
     private static RelyingParty.Login loginOf(JsonNode caze) {

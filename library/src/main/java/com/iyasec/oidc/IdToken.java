@@ -194,6 +194,17 @@ public final class IdToken {
         return found;
     }
 
+    /**
+     * The claims of an ID token this library validated earlier, read again
+     * without validating: the session cache keeps the token, not its claims.
+     *
+     * @param token the compact JWS
+     * @return its payload
+     */
+    static Map<String, Object> payload(String token) {
+        return part(token, 1);
+    }
+
     private static Map<String, Object> part(String token, int index) {
         String[] parts = token == null ? new String[0] : token.split("\\.", -1);
         if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {

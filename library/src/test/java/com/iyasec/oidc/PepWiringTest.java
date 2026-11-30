@@ -109,6 +109,47 @@ class PepWiringTest {
     }
 
     @Test
+    void decideSessionDeniesAnEndedSessionWithoutAsking() throws Exception {
+        // A central PEP whose service is unreachable: anything that asks it
+        // is Unavailable, so a Deny proves nothing was asked (Rust rp.rs
+        // decide_session).
+        Path file = Files.createTempFile("oidc-pep-session-", ".pem");
+        file.toFile().deleteOnExit();
+        Files.writeString(file, pemOf(ec()));
+        Map<String, Object> section = section(file);
+        section.put("mode", "central");
+        section.put("pdpUrl", "http://127.0.0.1:9");
+        section.put("timeoutMs", 500);
+        RelyingParty rp = RelyingParty.create(party(section));
+        try {
+            Access access = Access.of("read", "order", "42");
+            for (String id : new String[] {"never-signed-in", "", null}) {
+                Decision none = rp.decideSession(id, access);
+                assertEquals(Decision.Kind.DENY, none.kind());
+                assertEquals("no signed-in session", none.why());
+                assertEquals(403, none.httpStatus());
+            }
+            rp.sessionStore().put("s1", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
+                    System.currentTimeMillis() + 60_000L, "openid"));
+            Decision live = rp.decideSession("s1", access, Map.of("email", "a@x.test"));
+            assertEquals(Decision.Kind.UNAVAILABLE, live.kind(), "a live session is asked");
+            rp.removeSession("s1");
+            Decision ended = rp.decideSession("s1", access);
+            assertEquals(Decision.Kind.DENY, ended.kind());
+            assertEquals("no signed-in session", ended.why());
+        } finally {
+            rp.pep().stop();
+            rp.pep().close();
+        }
+        // Without a pep section a live session is Unavailable, an ended one Denied.
+        RelyingParty plain = RelyingParty.create(party(null));
+        plain.sessionStore().put("s2", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
+                System.currentTimeMillis() + 60_000L, "openid"));
+        assertEquals("no pep section is configured", plain.decideSession("s2", Access.of("read", "order", "42")).why());
+        assertEquals("no signed-in session", plain.decideSession("gone", Access.of("read", "order", "42")).why());
+    }
+
+    @Test
     void theReceiversTlsClientKeyMustDifferFromThePepKey() throws Exception {
         String pem = pemOf(ec());
         Path file = Files.createTempFile("oidc-pep-tls-", ".pem");

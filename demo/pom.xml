@@ -17,6 +17,13 @@
       <artifactId>oidc-caep-risc</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!-- The library's PEP dependency is optional, so an application that
+         uses the PEP, as the demo does, names it itself. -->
+    <dependency>
+      <groupId>com.iyasec</groupId>
+      <artifactId>iya-pep</artifactId>
+      <version>0.1.0</version>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
