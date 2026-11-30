@@ -69,6 +69,28 @@ public final class PepWiring {
     }
 
     /**
+     * {@link #build}, then the PEP's start: registration, and in local mode
+     * the first pull, then the PEP's own thread. An unreachable service is
+     * retried there, and decisions stay a refusal until then.
+     *
+     * @param config the relying party's configuration
+     * @param metadata the provider's metadata
+     * @param dpop the live DPoP signer, or null when DPoP is not in use
+     * @return the started PEP, or null when there is no section
+     */
+    static Pep buildAndStart(Map<String, Object> config, Map<String, Object> metadata, Dpop dpop) {
+        Pep pep = build(config, metadata, dpop);
+        if (pep != null) {
+            try {
+                pep.start();
+            } catch (PepException err) {
+                throw new OidcError("config", err.detail(), err);
+            }
+        }
+        return pep;
+    }
+
+    /**
      * The PEP's subject for a sign-in.
      *
      * @param login the sign-in

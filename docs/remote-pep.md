@@ -9,7 +9,7 @@ The PEP never permits by default. A decision is a permit or it is not, and anyth
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| Dependency | `com.iyasec:iya-pep` (always on; there is no feature flag) | the same package |
+| Dependency | `com.iyasec:iya-pep`, an optional dependency the application adds | the same package |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is a refusal, and a Permit cache (if on) is emptied | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -121,7 +121,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## The dependency
 
-There is no feature flag. `library/pom.xml` depends on `com.iyasec:iya-pep:0.1.0`. Do not add it to the demo module: the shaded jar takes it transitively.
+`com.iyasec:iya-pep` is an **optional** dependency of this library (`<optional>true</optional>` in `library/pom.xml`), as the Rust library's `pep` feature. The library builds and works without it. An application that configures a `pep` section adds it itself; the demo module does:
 
 ```xml
 <dependency>
@@ -131,7 +131,9 @@ There is no feature flag. `library/pom.xml` depends on `com.iyasec:iya-pep:0.1.0
 </dependency>
 ```
 
-The package is not on Maven Central yet. The image's test stage and its build stage clone `https://github.com/rcbj/iya-pep-java.git` branch `develop` and install it before `mvn`. A build fails until that branch is pushed. Do not merge this library's PEP work to `main` until `iya-pep` is on Maven Central. `develop` may be ahead of `main`.
+A `pep` section without the package on the classpath is refused by `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSupport.available()` says whether it is there. `decide`, `decideSession` and `pep()` name the package's types, so call them only in an application that has it.
+
+The package is not on Maven Central yet. The image's test stage and its build stage fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645`, in `Dockerfile`), never a branch, and install it before `mvn`, so the PEP tests always run. `NoPepClasspathTest` loads the library without the package and checks both halves. Do not merge this library's PEP work to `main` until `iya-pep` is on Maven Central. `develop` may be ahead of `main`.
 
 A section that names no `mode` is `local`. Both modes are in the one dependency.
 
@@ -193,7 +195,7 @@ Answer the request with `httpStatus()` rather than your own mapping, so a failur
 
 Only the properties the catalogue declares are sent.
 
-**Signed out.** This library's session store holds `SessionTokens`, not the sign-in's claims, so there is no `decideSession`. Ask whether the person is signed in (the demo answers 401, heading `Sign in first`) before you call `decide`. A session the receiver has ended is gone from the demo's own session, and the next request is that 401.
+**Ended sessions.** `rp.decideSession(sessionId, access)` (and `decideSession(sessionId, access, userinfo)`) looks the sign-in up in the relying party's session cache. A session that is gone (signed out, expired, a failed refresh, or ended by a CAEP `session-revoked` the receiver handled) is a Deny, reason `no signed-in session`, and iya-sts isn't asked. A live one is decided as `decide` would, with the subject rebuilt from the session's ID token (validated when the session was stored). The demo keeps its own session and asks whether the person is signed in (401, heading `Sign in first`) before it calls `decide`.
 
 **Without a `pep` section**, `rp.pep()` is null and `decide` returns an `Unavailable` decision (`httpStatus()` 403) whose reason is `no pep section is configured`. It does not throw, and nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide` and does not construct a `Decision`.
 

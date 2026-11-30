@@ -17,7 +17,6 @@ import com.iyasec.oidc.ssf.SignalsReceiver;
 import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
 import com.iyasec.pep.Pep;
-import com.iyasec.pep.PepException;
 
 /** A confidential OpenID Connect relying party. Tokens stay in this process. */
 public final class RelyingParty {
@@ -120,16 +119,13 @@ public final class RelyingParty {
                 ? JwsCrypto.loadPrivateKey(String.valueOf(config.get("privateKeyPem")), config.get("privateKeyAlg") == null ? "RS256" : String.valueOf(config.get("privateKeyAlg")))
                 : null;
         Dpop dpop = dpopFor(config, metadata);
-        Pep pep = PepWiring.build(config, metadata, dpop);
-        // Registration, and in local mode the first pull, then the PEP's own
-        // thread. An unreachable service is retried there. Decisions stay a
-        // refusal until then. decide itself never throws.
-        if (pep != null) {
-            try {
-                pep.start();
-            } catch (PepException err) {
-                throw new OidcError("config", err.detail(), err);
-            }
+        // com.iyasec:iya-pep is optional. Without a pep section nothing here
+        // touches it, so a build without the package works; a section
+        // without the package is refused before anything else is tried.
+        Pep pep = null;
+        if (config.get("pep") != null) {
+            PepSupport.require();
+            pep = PepWiring.buildAndStart(config, metadata, dpop);
         }
         return new RelyingParty(config, metadata, key, dpop, pep);
     }
@@ -168,6 +164,60 @@ public final class RelyingParty {
     public Decision decide(Login login, Access access, Map<String, ?> userinfo) {
         if (pep == null) return Decision.unavailable("no pep section is configured");
         return pep.decide(PepWiring.subjectWithUserinfo(login, userinfo == null ? Map.of() : userinfo), access);
+    }
+
+    /**
+     * {@link #decide(Login, Access)} for the sign-in kept under
+     * {@code sessionId}. A session that has ended (signed out, expired, a
+     * failed refresh, or ended by a CAEP {@code session-revoked}) has no
+     * subject, and is denied ({@code no signed-in session}) without asking
+     * iya-sts. The subject is rebuilt from the session's ID token, which was
+     * validated when the session was stored.
+     *
+     * @param sessionId the session identifier given to, or returned by,
+     *        {@link #complete(Map, Transaction, String)}
+     * @param access the action and the resource
+     * @return the PEP's decision
+     */
+    public Decision decideSession(String sessionId, Access access) {
+        return decideSession(sessionId, access, Map.of());
+    }
+
+    /**
+     * {@link #decideSession(String, Access)} with userinfo claims laid over
+     * the ID token's.
+     *
+     * @param sessionId the session identifier
+     * @param access the action and the resource
+     * @param userinfo claims the application fetched, or an empty map
+     * @return the PEP's decision
+     */
+    public Decision decideSession(String sessionId, Access access, Map<String, ?> userinfo) {
+        Login login = sessionLogin(sessionId);
+        if (login == null) return Decision.deny("no signed-in session");
+        return decide(login, access, userinfo);
+    }
+
+    /** The sign-in kept under a session, from its tokens, or null when there is none. */
+    private Login sessionLogin(String sessionId) {
+        if (!text(sessionId)) return null;
+        SessionTokens cached = sessions.get(sessionId);
+        if (cached == null) return null;
+        Map<String, Object> claims;
+        try {
+            claims = new LinkedHashMap<>(IdToken.payload(cached.idToken()));
+        } catch (OidcError err) {
+            Caught.error(err);
+            claims = new LinkedHashMap<>();
+        }
+        if (text(cached.subject())) claims.put("sub", cached.subject());
+        Login login = new Login();
+        login.subject = cached.subject();
+        login.claims = claims;
+        login.idToken = cached.idToken();
+        login.preferredUsername = claim(claims, "preferred_username");
+        login.sessionId = sessionId;
+        return login;
     }
 
     private static Dpop dpopFor(Map<String, Object> config, Map<String, Object> metadata) {

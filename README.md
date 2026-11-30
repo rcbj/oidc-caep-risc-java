@@ -66,7 +66,7 @@ Map<String, Object> claims = rp.userinfo(token.accessToken, token.tokenType, who
 
 ## Embedded PEP
 
-Ask iya-sts's authorization policy whether a signed-in person may act on a resource, through the embedded Remote PEP (the shared [`iya-pep`](https://github.com/rcbj/iya-pep-java) package, `com.iyasec:iya-pep:0.1.0`; iya-sts [#1206](https://github.com/rcbj/iya-sts/issues/1206)). There is no feature flag: the dependency is always on. **[docs/remote-pep.md](docs/remote-pep.md) is the full guide.** Do not merge this to `main` until that package is on Maven Central.
+Ask iya-sts's authorization policy whether a signed-in person may act on a resource, through the embedded Remote PEP (the shared [`iya-pep`](https://github.com/rcbj/iya-pep-java) package, `com.iyasec:iya-pep:0.1.0`; iya-sts [#1206](https://github.com/rcbj/iya-sts/issues/1206)). The dependency is optional: add it to an application that configures a `pep` section; without it the library works and a `pep` section is refused. **[docs/remote-pep.md](docs/remote-pep.md) is the full guide.** Do not merge this to `main` until that package is on Maven Central.
 
 ```json
 "pep": { "name": "pep-orders", "mode": "local", "assertionKey": "demo/generated/pep-key.pem" }
@@ -120,7 +120,7 @@ People's sessions are not credentials of the application: their tokens stay in t
 
 ### The embedded PEP's credentials
 
-The PEP (`pep` section; `com.iyasec:iya-pep` is always on the classpath) is a separate identity at iya-sts: it never signs in as the application or as a person. [docs/remote-pep.md](docs/remote-pep.md#credentials) has the detail.
+The PEP (`pep` section; `com.iyasec:iya-pep`, an optional dependency) is a separate identity at iya-sts: it never signs in as the application or as a person. [docs/remote-pep.md](docs/remote-pep.md#credentials) has the detail.
 
 | Credential | Type / algorithm | Made or issued by | Where it lives | Used for | How iya-sts learns of it | Rotation |
 |---|---|---|---|---|---|---|
