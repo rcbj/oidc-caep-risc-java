@@ -105,6 +105,10 @@ public final class Demo {
                 send(exchange, 200, Files.readAllBytes(ROOT.resolve("demo/public/app.js")), "text/javascript; charset=utf-8", null);
                 return;
             }
+            if ("/menu.js".equals(path)) {
+                send(exchange, 200, Files.readAllBytes(ROOT.resolve("demo/public/menu.js")), "text/javascript; charset=utf-8", null);
+                return;
+            }
             if ("/".equals(path) && "GET".equals(method)) {
                 home(exchange);
                 return;
@@ -156,19 +160,21 @@ public final class Demo {
         }
         if (session != null) {
             RelyingParty.Login login = session.login;
-            String who = first(login.preferredUsername, login.email, login.subject);
+            // The username claim, not the subject: iya-sts's PIP and this
+            // heading both name the person by their username.
+            String who = displayName(login);
             StringBuilder rows = new StringBuilder();
             row(rows, "Subject", login.subject);
             row(rows, "Issuer", login.issuer);
             row(rows, "Email", login.email);
             row(rows, "Name", login.name);
-            row(rows, "Username", login.preferredUsername);
+            row(rows, "Username", usernameOf(login));
             row(rows, "Token type", login.tokenType);
             row(rows, "UserInfo", userinfo(party, session));
             String body = "<h1>Signed in as " + esc(who) + "</h1><p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p><table class=\"facts\">" + rows
                     + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p><p><small>Shared Signals: "
                     + esc(receiverState) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
-            send(exchange, 200, page("Signed in", body), "text/html; charset=utf-8", null);
+            send(exchange, 200, pageFor("Signed in", body, login), "text/html; charset=utf-8", null);
             return;
         }
         String issuer = party == null ? "" : " of " + esc(party.metadata().get("issuer"));
@@ -184,8 +190,7 @@ public final class Demo {
         Session session = session(exchange);
         String subject = null;
         if (session != null) {
-            RelyingParty.Login login = session.login;
-            String who = first(login.preferredUsername, login.email, login.subject);
+            String who = displayName(session.login);
             if (!who.isEmpty()) subject = who;
         }
         Map<String, Object> body = new LinkedHashMap<>();
@@ -232,21 +237,33 @@ public final class Demo {
             party = null;
         }
         if (party == null || party.pep() == null) {
-            send(exchange, 403, page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"), "text/html; charset=utf-8", null);
+            send(exchange, 403, pageFor("Not allowed", "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for.</p>", session.login), "text/html; charset=utf-8", null);
             return;
         }
         Map<String, Object> claims = userinfoClaims(party, session);
         Decision decision = party.decide(session.login, access, claims);
         int status = decision.httpStatus();
+        RelyingParty.Login login = session.login;
         if (decision.isPermit()) {
             if (order) {
-                send(exchange, status, page("Order " + id, "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>"), "text/html; charset=utf-8", null);
+                send(exchange, status, pageFor("Order " + id, "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>", login), "text/html; charset=utf-8", null);
             } else {
-                send(exchange, status, page("Allowed", "<h1>Allowed</h1><p>The PEP permitted it: your attr1 is abc123.</p>"), "text/html; charset=utf-8", null);
+                send(exchange, status, pageFor("Allowed", "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>", login), "text/html; charset=utf-8", null);
             }
             return;
         }
-        send(exchange, status, page("Not allowed", "<h1>Not allowed</h1>"), "text/html; charset=utf-8", null);
+        // A deny and any other PEP failure are both 403. The heading stays
+        // "Not allowed"; the sentence says which decision it was.
+        String why = decision.why() == null ? "" : decision.why();
+        String detail;
+        if (decision.kind() == Decision.Kind.DENY) {
+            detail = order
+                    ? "<h1>Not allowed</h1><p>The PEP denied <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(why) + "</p>"
+                    : "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(why) + "</p>";
+        } else {
+            detail = "<h1>Not allowed</h1><p class=\"problem\">The PEP could not decide: " + esc(why) + "</p>";
+        }
+        send(exchange, status, pageFor("Not allowed", detail, login), "text/html; charset=utf-8", null);
     }
 
     private static void rememberEvent(Map<String, Object> event) {
@@ -259,7 +276,14 @@ public final class Demo {
     }
 
     private static void login(HttpExchange exchange) throws IOException {
-        RelyingParty.Transaction request = rp().authorize();
+        // Only the two prompts the menu asks for; anything else is the ordinary sign-in.
+        String prompt = query(exchange.getRequestURI().getRawQuery()).get("prompt");
+        RelyingParty.AuthorizeOptions options = null;
+        if ("login".equals(prompt) || "select_account".equals(prompt)) {
+            options = new RelyingParty.AuthorizeOptions();
+            options.prompt = prompt;
+        }
+        RelyingParty.Transaction request = rp().authorize(options);
         Map<String, Object> txn = new LinkedHashMap<>();
         txn.put("state", request.state);
         txn.put("nonce", request.nonce);
@@ -564,17 +588,75 @@ public final class Demo {
     }
 
     private static byte[] page(String title, String body) {
+        return pageFor(title, body, null);
+    }
+
+    /** A page, with the top bar's links and user menu when someone is signed in. */
+    private static byte[] pageFor(String title, String body, RelyingParty.Login who) {
+        String nav = who == null ? "" : siteNav();
+        String menu = who == null ? "" : userMenu(who);
+        String script = who == null ? "" : "<script src=\"/menu.js\" defer></script>";
         String html = """
                 <!doctype html>
                 <html lang="en">
                 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>%s</title><link rel="stylesheet" href="/styles.css"></head>
-                <body><header><a href="/">oidc-caep-risc demo</a></header><main>
+                <body><header class="topbar"><a href="/">oidc-caep-risc demo</a>%s%s</header><main>
                 %s
-                </main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>
+                </main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer>%s</body>
                 </html>
-                """.formatted(esc(title), body);
+                """.formatted(esc(title), nav, menu, body, script);
         return html.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The top bar's links, for a signed-in person. */
+    private static String siteNav() {
+        return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a>"
+                + "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
+    }
+
+    /**
+     * The sign-in's username: the {@code username} claim, else
+     * {@code preferred_username}. Empty when neither is there. Not {@code sub}.
+     */
+    static String usernameOf(RelyingParty.Login login) {
+        if (login == null) return "";
+        Object username = login.claims == null ? null : login.claims.get("username");
+        if (username instanceof String text && !text.isEmpty()) return text;
+        return login.preferredUsername == null ? "" : login.preferredUsername;
+    }
+
+    /** The heading, the menu and {@code /live-status}: the username, else the email, else the subject. */
+    static String displayName(RelyingParty.Login login) {
+        if (login == null) return "";
+        return first(usernameOf(login), login.email, login.subject);
+    }
+
+    /** The top bar's account menu: this sign-in, another account, and sign-out. */
+    private static String userMenu(RelyingParty.Login login) {
+        String name = displayName(login);
+        String initial = "?";
+        for (int i = 0; i < name.length(); ) {
+            int point = name.codePointAt(i);
+            if (Character.isLetterOrDigit(point)) {
+                initial = new String(Character.toChars(point)).toUpperCase(java.util.Locale.ROOT);
+                break;
+            }
+            i += Character.charCount(point);
+        }
+        String detail = "";
+        if (login.name != null && !login.name.isEmpty() && !login.name.equals(name)) detail = login.name;
+        else if (login.email != null && !login.email.isEmpty() && !login.email.equals(name)) detail = login.email;
+        String detailHtml = detail.isEmpty() ? "" : "<span class=\"muted small\">" + esc(detail) + "</span>";
+        return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial)
+                + "</span><span class=\"menu-name\" title=\"" + esc(name) + "\">" + esc(name) + "</span><span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<div class=\"menu-row static\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial) + "</span><span class=\"menu-who\"><span>" + esc(name) + "</span>" + detailHtml + "</span></div>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?prompt=login\"><span class=\"avatar plus\" aria-hidden=\"true\">+</span>Sign in with another account</a>"
+                + "<p class=\"muted small menu-note\">The identity provider asks who you are, even if it already knows. This demo keeps one sign-in per browser: the new account replaces this one.</p>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out " + esc(name) + "</button></form></div></details>";
     }
 
     private static void row(StringBuilder rows, String name, String value) {
@@ -602,6 +684,54 @@ public final class Demo {
         byte[] buf = new byte[32];
         new SecureRandom().nextBytes(buf);
         return buf;
+    }
+
+    /**
+     * Starts the demo on loopback for a unit test. The caller stops the
+     * server and then calls {@link #resetForTest()}.
+     */
+    static HttpServer openForTest(String config, int port) throws IOException {
+        resetForTest();
+        configPath = config;
+        publicUrl = "http://127.0.0.1:" + port;
+        secureCookies = true;
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+        server.createContext("/", Demo::route);
+        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "demo-test");
+            thread.setDaemon(true);
+            return thread;
+        }));
+        server.start();
+        return server;
+    }
+
+    /** Drops the relying party, the receiver and every local session. */
+    static void resetForTest() {
+        if (receiver != null) {
+            try {
+                receiver.stop();
+            } catch (RuntimeException err) {
+                Caught.error(err);
+            }
+            receiver = null;
+        }
+        if (rp != null && rp.pep() != null) {
+            try {
+                rp.pep().stop();
+            } catch (RuntimeException err) {
+                Caught.error(err);
+            }
+            try {
+                rp.pep().close();
+            } catch (RuntimeException err) {
+                Caught.error(err);
+            }
+        }
+        rp = null;
+        receiverState = "";
+        SESSIONS.clear();
+        LIVE_EVENTS.clear();
     }
 
     private static final class Session {
