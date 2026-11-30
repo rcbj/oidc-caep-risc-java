@@ -10,7 +10,7 @@ WORKDIR /src
 # iya-pep is not on Maven Central yet. The suite compiles against this commit.
 RUN git init /opt/iya-pep \
  && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /opt/iya-pep fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
  && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install
 # Both modules: library/ (the published library) and demo/ (the demo, and
@@ -29,7 +29,7 @@ WORKDIR /src
 # The same pin as the test stage: the demo image compiles against that commit.
 RUN git init /opt/iya-pep \
  && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /opt/iya-pep fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
  && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install
 COPY pom.xml .
