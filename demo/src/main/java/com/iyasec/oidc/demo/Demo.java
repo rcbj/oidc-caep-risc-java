@@ -331,8 +331,25 @@ public final class Demo {
         redirect(exchange, 303, "/", List.of(cookie("oidc_session", "", "/", 0)));
     }
 
-    private static RelyingParty rp() {
-        if (rp != null) return rp;
+    /** Held while the relying party (and its receiver) is built, so it is built once. */
+    private static final Object RP_LOCK = new Object();
+
+    /**
+     * The relying party, built on first use. The configuration file may be
+     * written by the install script after the demo starts, so a failure is
+     * retried on the next request; RP_LOCK makes concurrent first requests
+     * build one relying party and start one receiver, not one each.
+     */
+    static RelyingParty rp() {
+        RelyingParty ready = rp;
+        if (ready != null) return ready;
+        synchronized (RP_LOCK) {
+            if (rp != null) return rp;
+            return buildRp();
+        }
+    }
+
+    private static RelyingParty buildRp() {
         try {
             Map<String, Object> raw = loadRaw();
             applyRedirects(raw, port());
