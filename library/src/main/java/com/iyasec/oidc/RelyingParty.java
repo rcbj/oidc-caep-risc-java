@@ -144,9 +144,9 @@ public final class RelyingParty {
     }
 
     /**
-     * Decides one access for a sign-in. With no {@code pep} section this
-     * throws: the caller answers 403 itself, and nothing here permits by
-     * default. {@code pep.decide} never throws.
+     * Decides one access for a sign-in. With no {@code pep} section the
+     * answer is {@code Unavailable} ({@code httpStatus()} 403): nothing here
+     * permits by default, and nothing here throws.
      *
      * @param login the sign-in
      * @param access the action and the resource
@@ -166,7 +166,7 @@ public final class RelyingParty {
      * @return the PEP's decision
      */
     public Decision decide(Login login, Access access, Map<String, ?> userinfo) {
-        if (pep == null) throw new OidcError("config", "no pep section is configured");
+        if (pep == null) return Decision.unavailable("no pep section is configured");
         return pep.decide(PepWiring.subjectWithUserinfo(login, userinfo == null ? Map.of() : userinfo), access);
     }
 
