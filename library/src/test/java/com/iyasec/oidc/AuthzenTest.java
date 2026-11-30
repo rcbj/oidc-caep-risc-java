@@ -13,6 +13,7 @@ import com.iyasec.pep.authzen.Catalogue;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * answer: Permit with each obligation's kind and properties, Deny, or
  * Unavailable. A {@code knownLocalDefect} that is still wrong is not a
  * failure; one that now matches fails so the mark can be removed.
+ * {@code AUTHZEN_LIVE_PLAN} enables the live central-against-local run.
  */
 class AuthzenTest {
     @Test
@@ -113,7 +115,7 @@ class AuthzenTest {
                 Map<String, Object> section = pepSection(name, pem.toAbsolutePath().toString(), identifier, origin, table.get("supportedObligations"));
                 RelyingParty rp = RelyingParty.create(party(section, identifier));
                 parties.put(key, rp);
-                assertTrue(waitReady(rp), name + " never held its policy: " + rp.pep().status().lastError);
+                assertTrue(waitReady(rp, true), name + " never held its policy: " + rp.pep().status().lastError);
             }
             List<String> wrong = new ArrayList<>();
             JsonNode cases = table.get("cases");
@@ -252,11 +254,13 @@ class AuthzenTest {
         return answer;
     }
 
-    private static boolean waitReady(RelyingParty rp) throws InterruptedException {
+    /** Registered, and in local mode holding a compiled set. */
+    private static boolean waitReady(RelyingParty rp, boolean local) throws InterruptedException {
         Pep pep = rp.pep();
+        if (pep == null) return false;
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
         while (System.nanoTime() < deadline) {
-            if (pep.status().registered && pep.status().holdsPolicy) return true;
+            if (pep.status().registered && (!local || pep.status().holdsPolicy)) return true;
             Thread.sleep(200);
         }
         return false;
@@ -479,12 +483,20 @@ class AuthzenTest {
     }
 
     private static Map<String, Object> pepSection(String name, String keyPath, String application, String pdpUrl, JsonNode supported) {
+        return pepSection(name, "local", keyPath, application, pdpUrl, supported);
+    }
+
+    /**
+     * A pep section. {@code pdpUrl} null leaves the provider's issuer, which
+     * is what a live central PEP and a live local PEP both use.
+     */
+    private static Map<String, Object> pepSection(String name, String mode, String keyPath, String application, String pdpUrl, JsonNode supported) {
         Map<String, Object> section = new LinkedHashMap<>();
         section.put("name", name);
-        section.put("mode", "local");
+        section.put("mode", mode);
         section.put("assertionKey", keyPath);
         section.put("application", application);
-        section.put("pdpUrl", pdpUrl);
+        if (pdpUrl != null) section.put("pdpUrl", pdpUrl);
         section.put("signals", false);
         section.put("pollIntervalMs", 1000);
         section.put("heartbeatIntervalMs", 10000);
@@ -532,5 +544,138 @@ class AuthzenTest {
 
     private static String pemOf(byte[] der) {
         return "-----BEGIN PRIVATE KEY-----\n" + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8)).encodeToString(der) + "\n-----END PRIVATE KEY-----\n";
+    }
+
+    /**
+     * Central and local on a real iya-sts, for {@code scripts/live_authzen.py}.
+     * A divergence fails the test. {@code knownLocalDefect} is not a pass.
+     */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AUTHZEN_LIVE_PLAN", matches = ".+")
+    void liveCentralEqualsLocal() throws Exception {
+        JsonNode plan = Jsons.MAPPER.readTree(Files.readString(Path.of(System.getenv("AUTHZEN_LIVE_PLAN"))));
+        JsonNode table = table();
+        String ca = Files.readString(Path.of(plan.path("tlsCa").asText()));
+        Map<String, RelyingParty> parties = new LinkedHashMap<>();
+        List<RelyingParty> opened = new ArrayList<>();
+        try {
+            List<String> notReady = new ArrayList<>();
+            JsonNode apps = plan.get("apps");
+            List<String> keys = new ArrayList<>();
+            if (apps != null && apps.isObject()) apps.fieldNames().forEachRemaining(keys::add);
+            for (String key : keys) {
+                JsonNode app = apps.get(key);
+                String identifier = app.path("application").asText();
+                for (String mode : List.of("central", "local")) {
+                    JsonNode pepNode = app.get(mode);
+                    if (pepNode == null || !pepNode.isObject()) {
+                        notReady.add(key + " " + mode + ": the plan names no PEP");
+                        continue;
+                    }
+                    Map<String, Object> section = pepSection(
+                            pepNode.path("name").asText(), mode, pepNode.path("key").asText(),
+                            identifier, null, plan.get("supportedObligations"));
+                    Map<String, Object> doc = new LinkedHashMap<>();
+                    doc.put("metadataUrl", plan.path("metadataUrl").asText());
+                    doc.put("clientId", identifier);
+                    doc.put("clientSecret", "unused-by-this-test");
+                    doc.put("tokenEndpointAuthMethod", "client_secret_basic");
+                    doc.put("redirectUri", "http://127.0.0.1/callback");
+                    doc.put("tlsCa", ca);
+                    doc.put("signals", false);
+                    doc.put("pep", section);
+                    RelyingParty rp;
+                    try {
+                        rp = RelyingParty.create(doc);
+                    } catch (RuntimeException err) {
+                        notReady.add(key + " " + mode + ": " + err.getMessage());
+                        continue;
+                    }
+                    opened.add(rp);
+                    parties.put(key + "\n" + mode, rp);
+                    if (!waitReady(rp, "local".equals(mode))) {
+                        String why = rp.pep() == null ? "no pep" : rp.pep().status().lastError;
+                        notReady.add(key + " " + mode + ": " + why);
+                    }
+                }
+            }
+            assertTrue(notReady.isEmpty(), "PEPs not ready: " + notReady);
+
+            JsonNode cases = table.get("cases");
+            int equal = 0;
+            int asExpected = 0;
+            List<ObjectNode> mismatches = new ArrayList<>();
+            for (int i = 0; i < cases.size(); i++) {
+                JsonNode caze = cases.get(i);
+                String name = caze.path("name").asText();
+                String app = caze.path("app").asText();
+                RelyingParty centralParty = parties.get(app + "\ncentral");
+                RelyingParty localParty = parties.get(app + "\nlocal");
+                if (centralParty == null || localParty == null) {
+                    ObjectNode miss = Jsons.MAPPER.createObjectNode();
+                    miss.put("case", name);
+                    miss.put("app", app);
+                    miss.put("centralWhy", centralParty == null ? "no relying party" : "");
+                    miss.put("localWhy", localParty == null ? "no relying party" : "");
+                    mismatches.add(miss);
+                    continue;
+                }
+                Decision central = decide(centralParty, caze, i);
+                Decision local = decide(localParty, caze, i);
+                JsonNode c = answerOf(central);
+                JsonNode l = answerOf(local);
+                JsonNode e = expectedOf(caze);
+                if (c.equals(l)) equal++;
+                if (c.equals(e) && l.equals(e)) asExpected++;
+                if (!c.equals(l) || !c.equals(e) || !l.equals(e)) {
+                    ObjectNode miss = Jsons.MAPPER.createObjectNode();
+                    miss.put("case", name);
+                    miss.put("app", app);
+                    miss.set("central", c);
+                    miss.set("local", l);
+                    miss.set("expected", e);
+                    miss.put("centralWhy", whyOf(central));
+                    miss.put("localWhy", whyOf(local));
+                    mismatches.add(miss);
+                }
+            }
+            ArrayNode statuses = Jsons.MAPPER.createArrayNode();
+            for (Map.Entry<String, RelyingParty> entry : parties.entrySet()) {
+                String[] parts = entry.getKey().split("\n", 2);
+                com.iyasec.pep.Status status = entry.getValue().pep().status();
+                ObjectNode row = Jsons.MAPPER.createObjectNode();
+                row.put("app", parts[0]);
+                row.put("mode", parts.length > 1 ? parts[1] : "");
+                row.put("decisions", status.decisions);
+                row.put("allowed", status.allowed);
+                row.put("refused", status.refused);
+                row.put("unavailable", status.unavailable);
+                row.put("policyCount", status.policyCount);
+                row.put("lastError", status.lastError == null ? "" : status.lastError);
+                statuses.add(row);
+            }
+            ObjectNode result = Jsons.MAPPER.createObjectNode();
+            result.put("cases", cases.size());
+            result.put("centralEqualsLocal", equal);
+            result.put("asExpected", asExpected);
+            result.set("mismatches", Jsons.MAPPER.valueToTree(mismatches));
+            result.set("peps", statuses);
+            System.out.println("AUTHZEN-RESULT " + Jsons.MAPPER.writeValueAsString(result));
+            System.out.flush();
+            List<String> listing = new ArrayList<>();
+            for (ObjectNode miss : mismatches) {
+                listing.add(miss.path("case").asText() + " [" + miss.path("app").asText() + "]: central "
+                        + miss.get("central") + " / local " + miss.get("local") + " / expected " + miss.get("expected")
+                        + " (central: " + miss.path("centralWhy").asText() + "; local: " + miss.path("localWhy").asText() + ")");
+            }
+            assertTrue(listing.isEmpty(), listing.size() + " of " + cases.size() + " cases differ:\n" + String.join("\n", listing));
+        } finally {
+            for (RelyingParty rp : opened) {
+                if (rp.pep() == null) continue;
+                Pep pep = rp.pep();
+                pep.stop();
+                pep.close();
+            }
+        }
     }
 }
