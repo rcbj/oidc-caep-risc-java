@@ -64,6 +64,21 @@ RelyingParty.Credentials token = rp.sessionAccessToken(localSessionId);
 Map<String, Object> claims = rp.userinfo(token.accessToken, token.tokenType, who.subject);
 ```
 
+## Thread safety
+
+One `RelyingParty` serves every user of a web application: share it across request threads. `authorize`, `complete`, `sessionAccessToken`, `removeSession`, `refresh`, `clientCredentials`, `userinfo`, `decide` and `decideSession` may be called concurrently, for the same session or for different ones.
+
+- An authorization code is accepted once, however many threads present it.
+- `sessionAccessToken` and `removeSession` take the same lock for a session, so a sign-out (or a `session-revoked`) during a refresh wins: the refresh cannot put the tokens back.
+- The provider's JWKS and the client credentials token are cached and refreshed single-flight: concurrent callers share one request.
+- `MemorySessionStore` is thread-safe. A `SessionStore` you install must be too; the relying party serialises its writes for one session, not across sessions.
+
+One `SignalsReceiver` serves the application as well. `track` and `untrack` may be called from request threads while it polls; `start`, `stop` and `pollOnce` may be called from any thread, and concurrent calls to `start` make one stream and one poll loop. `onEndSessions` and the event handlers run on the poll thread, so what they touch must be thread-safe. Register handlers with `on` before `start`. `MemorySessionIndex` is thread-safe.
+
+The demo keeps one session per browser: a second callback for the same sign-in is refused before its code is exchanged, and a sign-in in a browser that has a session ends that session (its tokens and its Shared Signals tracking too).
+
+Not shared: a `Transaction` belongs to one sign-in, and a `Login` or `Credentials` to the request that got it. Copy what you keep.
+
 ## Embedded PEP
 
 Ask iya-sts's authorization policy whether a signed-in person may act on a resource, through the embedded Remote PEP (the shared [`iya-pep`](https://github.com/rcbj/iya-pep-java) package, `com.iyasec:iya-pep:0.1.0`; iya-sts [#1206](https://github.com/rcbj/iya-sts/issues/1206)). The dependency is optional: add it to an application that configures a `pep` section; without it the library works and a `pep` section is refused. **[docs/remote-pep.md](docs/remote-pep.md) is the full guide.** Do not merge this to `main` until that package is on Maven Central.
@@ -94,7 +109,7 @@ A catch that recovers does not throw. It is still logged. A poll is retried, the
 docker build --target test .
 ```
 
-The suite runs in a container. The tests build an in-process stub provider and a stub transmitter. They do not start iya-sts. `TrustChainTest` runs the install script's trust-chain code (Python, installed in the `test` stage) against an HTTPS stub on a four-certificate chain, and checks the library trusts the stub through the file it wrote.
+The suite runs in a container. The tests build an in-process stub provider and a stub transmitter. They do not start iya-sts. The `Concurrency*` classes release many threads together from a barrier: eight users signing in at once, one authorization code presented by sixteen threads, a sign-out during a refresh, the JWKS and client credentials fetched once, the session store and index under concurrent use, a `session-revoked` that ends only its person's sessions, concurrent `track`/`untrack` of one person, concurrent `start`, polling while stopping, and the demo serving several browsers, each seeing only its own session, and keeping one session when two sign-ins finish at once in one browser. The demo tests start the demo with `Demo.main`, in a JVM of their own, as the image does. `TrustChainTest` runs the install script's trust-chain code (Python, installed in the `test` stage) against an HTTPS stub on a four-certificate chain, and checks the library trusts the stub through the file it wrote.
 
 `python3 scripts/live_iya_sts.py` is the live half. It starts iya-sts when `IYA_STS_URL` is unset, runs the install script on the host in a scratch copy of this checkout (it registers the demo and writes the `tlsCa` chain), then builds this demo image from it, checks the image carries the chain, starts the demo with no CA mount and `TLS_CA_REFRESH=0`, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. It never binds port 3000, 8081 or 18481-18495; its defaults are 18544 (`LIVE_STS_PORT`) and 18644 (`LIVE_DEMO_PORT`). It needs `python3` (standard library only), `openssl` and Docker on the host, and installs nothing. When the install script generates a test-user password it writes it to `demo/generated/<user>.password` (mode 0600) and prints only that path. The nightly workflow runs the unit suite and this script. `python3 scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) adds the embedded PEP: `GET /orders/42` is 200, heading `Order 42` (the sign-in carried an `acr`), and `POST /orders/42` is 403, heading `Not allowed`. `GET /attribute-protected` is 200, heading `Allowed`, for `oidc-demo-user` and 403, heading `Not allowed`, for `oidc-demo-denied`, whose `GET /orders/42` is 200. `/live-status` `subject` is the username, not `sub`. The checks run in `central` and then in `local`, and a policy change arrives as `pep-policies-changed` on the signal stream. `python3 scripts/live_iya_sts.py --ui` (or `LIVE_UI=1`, defaults 18564 and 18664) signs both users in with a headless browser and checks the same pages. `python3 scripts/live_iya_sts.py --authzen` (or `LIVE_AUTHZEN=1`, default port 18554) requires a live central PEP and a live local PEP to agree on every AuthZEN case.
 

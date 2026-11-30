@@ -227,12 +227,12 @@ class DemoPepTest {
         final String origin;
         final Path config;
         final Pdp pdp;
-        private final HttpServer server;
+        private final DemoProcess server;
         private final Provider provider;
         private final List<RelyingParty> parties = new ArrayList<>();
         private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).connectTimeout(Duration.ofSeconds(10)).build();
 
-        private Fixture(String origin, Path config, HttpServer server, Provider provider, Pdp pdp) {
+        private Fixture(String origin, Path config, DemoProcess server, Provider provider, Pdp pdp) {
             this.origin = origin;
             this.config = config;
             this.server = server;
@@ -275,7 +275,7 @@ class DemoPepTest {
             pep.put("signals", false);
             doc.put("pep", pep);
             Files.writeString(config, Jsons.write(doc));
-            HttpServer server = Demo.openForTest(config.toAbsolutePath().toString(), port);
+            DemoProcess server = DemoProcess.start(config, port);
             return new Fixture(origin, config, server, provider, pdp);
         }
 
@@ -339,8 +339,7 @@ class DemoPepTest {
 
         @Override
         public void close() {
-            server.stop(0);
-            Demo.resetForTest();
+            server.close();
             for (RelyingParty party : parties) {
                 Pep pep = party.pep();
                 if (pep == null) continue;

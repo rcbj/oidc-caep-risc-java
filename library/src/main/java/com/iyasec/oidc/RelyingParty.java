@@ -11,7 +11,6 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import com.iyasec.oidc.ssf.SignalsReceiver;
 import com.iyasec.pep.Access;
@@ -28,13 +27,29 @@ public final class RelyingParty {
     private final Map<String, Object> metadata;
     private final PrivateKey key;
     private final List<String> algorithms;
-    private List<Map<String, Object>> jwks;
+    /**
+     * The provider's keys: an immutable list, published whole. A refresh is
+     * single-flight under {@link #jwksLock}, so a key rotation seen by many
+     * request threads at once costs one fetch.
+     */
+    private volatile List<Map<String, Object>> jwks;
+    private final Object jwksLock = new Object();
     private final Map<String, Long> usedCodes = new LinkedHashMap<>();
     private volatile CachedCredentials clientCredentials;
+    /** Held while a client credentials token is requested, so concurrent callers share one request. */
+    private final Object clientCredentialsLock = new Object();
     private final Dpop dpop;
     private final Pep pep;
     private volatile SessionStore sessions = new MemorySessionStore();
-    private final Map<String, Object> sessionLocks = new ConcurrentHashMap<>();
+    /**
+     * Locks for the session cache, chosen by the session identifier. A
+     * refresh, a sign-in that stores tokens and {@link #removeSession} all
+     * take the session's lock, so a refresh that is running when the session
+     * ends cannot put its tokens back. A fixed set of locks has no lifetime
+     * to manage: a per-session lock object that is dropped on sign-out lets
+     * the next caller lock a different object.
+     */
+    private final Object[] sessionLocks = newLocks(64);
 
     private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, PrivateKey key, Dpop dpop, Pep pep) {
         this.config = config;
@@ -411,8 +426,20 @@ public final class RelyingParty {
         }
         Login login = loginFrom(tokens, claims);
         login.sessionId = text(sessionId) ? sessionId : Codec.randomToken();
-        sessions.put(login.sessionId, sessionTokens(login));
+        synchronized (sessionLock(login.sessionId)) {
+            sessions.put(login.sessionId, sessionTokens(login));
+        }
         return login;
+    }
+
+    private static Object[] newLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) locks[i] = new Object();
+        return locks;
+    }
+
+    private Object sessionLock(String sessionId) {
+        return sessionLocks[Math.floorMod(sessionId.hashCode(), sessionLocks.length)];
     }
 
     /**
@@ -427,11 +454,9 @@ public final class RelyingParty {
      */
     public Credentials sessionAccessToken(String sessionId) {
         if (!text(sessionId)) throw new OidcError("session", "there is no session identifier");
-        Object lock = sessionLocks.computeIfAbsent(sessionId, id -> new Object());
-        synchronized (lock) {
+        synchronized (sessionLock(sessionId)) {
             SessionTokens cached = sessions.get(sessionId);
             if (cached == null) {
-                sessionLocks.remove(sessionId, lock);
                 throw new OidcError("session", "there are no tokens for this session");
             }
             long now = System.currentTimeMillis();
@@ -453,6 +478,12 @@ public final class RelyingParty {
                 throw new OidcError("session", "the session's refresh was refused: " + err.getMessage(), err, err.oauthError);
             }
             SessionTokens next = sessionTokens(refreshed);
+            // removeSession() takes this lock, so the session cannot end while
+            // the refresh runs; the check guards a store that something else
+            // (another process sharing it) emptied meanwhile.
+            if (sessions.get(sessionId) == null) {
+                throw new OidcError("session", "the session ended while its tokens were refreshed");
+            }
             sessions.put(sessionId, next);
             return credentialsOf(next);
         }
@@ -466,8 +497,11 @@ public final class RelyingParty {
      */
     public void removeSession(String sessionId) {
         if (!text(sessionId)) return;
-        sessions.remove(sessionId);
-        sessionLocks.remove(sessionId);
+        // The refresh's lock: a refresh in progress finishes (or fails) first,
+        // and then this removal wins.
+        synchronized (sessionLock(sessionId)) {
+            sessions.remove(sessionId);
+        }
     }
 
     private static SessionTokens sessionTokens(Login login) {
@@ -526,13 +560,22 @@ public final class RelyingParty {
         if (cached != null && cached.scope.equals(scope) && cached.until > now) {
             return cached.token;
         }
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("grant_type", "client_credentials");
-        body.put("scope", scope);
-        Credentials minted = credentialsFrom(token(body));
-        long until = minted.expiresAt != null ? minted.expiresAt.getTime() - 30_000 : now + 60_000;
-        clientCredentials = new CachedCredentials(scope, minted, until);
-        return minted;
+        // Single-flight: the callers that found no usable token wait here, and
+        // all but the first find the token the first one obtained.
+        synchronized (clientCredentialsLock) {
+            now = System.currentTimeMillis();
+            cached = clientCredentials;
+            if (cached != null && cached.scope.equals(scope) && cached.until > now) {
+                return cached.token;
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("grant_type", "client_credentials");
+            body.put("scope", scope);
+            Credentials minted = credentialsFrom(token(body));
+            long until = minted.expiresAt != null ? minted.expiresAt.getTime() - 30_000 : now + 60_000;
+            clientCredentials = new CachedCredentials(scope, minted, until);
+            return minted;
+        }
     }
 
     /**
@@ -665,7 +708,8 @@ public final class RelyingParty {
         checks.put("issuer", metadata.get("issuer"));
         checks.put("clientId", config.get("clientId"));
         checks.put("algorithms", extra.get("algorithms") == null ? algorithms : extra.get("algorithms"));
-        checks.put("jwks", keys(false));
+        List<Map<String, Object>> keysUsed = keys();
+        checks.put("jwks", keysUsed);
         checks.put("clockToleranceSec", config.get("clockToleranceSec"));
         checks.put("maxIdTokenAgeSec", config.get("maxIdTokenAgeSec"));
         checks.put("requireTypAndAtHash", config.get("requireIdTokenTypAndAtHash") != Boolean.FALSE);
@@ -678,16 +722,32 @@ public final class RelyingParty {
             return IdToken.validate(token, checks);
         } catch (OidcError err) {
             if (!"signature".equals(err.code)) throw err;
-            jwks = null;
-            checks.put("jwks", keys(true));
+            checks.put("jwks", refreshKeys(keysUsed));
             return IdToken.validate(token, checks);
         }
     }
 
-    private List<Map<String, Object>> keys(boolean force) {
-        if (!force && jwks != null) return jwks;
-        jwks = IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls());
-        return jwks;
+    /** The cached keys, fetched once when there are none. */
+    private List<Map<String, Object>> keys() {
+        List<Map<String, Object>> current = jwks;
+        if (current != null) return current;
+        synchronized (jwksLock) {
+            if (jwks == null) jwks = List.copyOf(IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls()));
+            return jwks;
+        }
+    }
+
+    /**
+     * Fetches the keys again because {@code stale} did not verify a
+     * signature, unless another thread already replaced {@code stale}: then
+     * its keys are used, and the provider is asked once, not once per thread.
+     */
+    private List<Map<String, Object>> refreshKeys(List<Map<String, Object>> stale) {
+        synchronized (jwksLock) {
+            if (jwks != null && jwks != stale) return jwks;
+            jwks = List.copyOf(IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls()));
+            return jwks;
+        }
     }
 
     private Map<String, Object> copy(Map<String, ?> body) {

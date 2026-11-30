@@ -45,6 +45,11 @@ public final class MemorySessionIndex {
         sessions.remove(localId);
     }
 
+    /** Whether a sign-in is followed. */
+    public synchronized boolean contains(String localId) {
+        return sessions.containsKey(localId);
+    }
+
     /** Removes one sign-in and returns it, for Remove Subject. */
     public synchronized Map<String, Object> take(String localId) {
         Map<String, Object> gone = sessions.remove(localId);

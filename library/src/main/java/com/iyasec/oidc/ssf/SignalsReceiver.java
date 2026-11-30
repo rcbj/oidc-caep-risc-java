@@ -51,14 +51,18 @@ public final class SignalsReceiver {
     private final Set<String> added = ConcurrentHashMap.newKeySet();
     /** {@code requested} or {@code excluded}, once known. A failed poll reports {@code down}. */
     private volatile EventStream pepStream;
-    private Map<String, Object> config;
-    private Map<String, Object> stream;
-    private List<Map<String, Object>> keys = List.of();
-    private long keysAt;
+    // Written by start() and the poll thread, read by request threads
+    // (track, untrack, the status): published through volatile fields.
+    private volatile Map<String, Object> config;
+    private volatile Map<String, Object> stream;
+    private volatile List<Map<String, Object>> keys = List.of();
+    private volatile long keysAt;
     private volatile boolean running;
     private final List<String> ack = new ArrayList<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
-    private final Map<String, List<Consumer<Map<String, Object>>>> handlers = new LinkedHashMap<>();
+    private final Map<String, List<Consumer<Map<String, Object>>>> handlers = new ConcurrentHashMap<>();
+    /** Held by start() and stop(), so two starts make one stream and one poll loop. */
+    private final Object lifecycle = new Object();
     private final Object lock = new Object();
     private Inflight inflight;
     private final java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
@@ -150,11 +154,17 @@ public final class SignalsReceiver {
     }
 
     public SignalsReceiver on(String eventType, Consumer<Map<String, Object>> handler) {
-        handlers.computeIfAbsent(eventType, key -> new ArrayList<>()).add(handler);
+        handlers.computeIfAbsent(eventType, key -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(handler);
         return this;
     }
 
     public void start() {
+        synchronized (lifecycle) {
+            startHeld();
+        }
+    }
+
+    private void startHeld() {
         if (running) return;
         config = discover();
         jwks(true);
@@ -178,7 +188,9 @@ public final class SignalsReceiver {
     }
 
     public void stop() {
-        running = false;
+        synchronized (lifecycle) {
+            running = false;
+        }
         reportPep(EventStream.DOWN);
         Thread thread = loopThread;
         if (thread != null && thread != Thread.currentThread()) {
@@ -549,6 +561,12 @@ public final class SignalsReceiver {
     }
 
     private void subjectAddedHeld(Map<String, ?> session) {
+        // track() adds to the index before it takes this lock, so an untrack()
+        // of the same sign-in can run in between; its Remove Subject found
+        // nothing to remove, and adding the subject now would follow a person
+        // nobody is signed in as.
+        Object localId = session.get("localId");
+        if (localId != null && !index.contains(String.valueOf(localId))) return;
         String[] where = subjectEndpoint("add_subject_endpoint");
         if (where == null) return;
         Map<String, Object> subject = subjectOfSession(session);
