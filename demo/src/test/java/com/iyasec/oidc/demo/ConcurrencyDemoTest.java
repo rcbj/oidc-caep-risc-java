@@ -10,9 +10,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -61,29 +59,11 @@ class ConcurrencyDemoTest {
     void concurrencySeveralBrowsersEachSeeOnlyTheirOwnSession() throws Exception {
         ExecutorService pool = Executors.newCachedThreadPool();
         Provider provider = Provider.start();
-        HttpServer demo = null;
+        DemoProcess demo = null;
         try {
-            int port;
-            try (ServerSocket socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
-                port = socket.getLocalPort();
-            }
+            int port = DemoProcess.freePort();
             String origin = "http://127.0.0.1:" + port;
-            Path dir = Files.createTempDirectory("oidc-demo-concurrency-");
-            Path config = dir.resolve("oidc.json");
-            Map<String, Object> doc = new LinkedHashMap<>();
-            doc.put("metadataUrl", provider.origin + "/.well-known/openid-configuration");
-            doc.put("clientId", CLIENT);
-            doc.put("clientSecret", SECRET);
-            doc.put("redirectUri", origin + "/callback");
-            doc.put("postLogoutRedirectUri", origin + "/");
-            doc.put("scopes", "openid profile email");
-            doc.put("tokenEndpointAuthMethod", "client_secret_basic");
-            doc.put("allowInsecure", true);
-            doc.put("par", "never");
-            doc.put("dpop", "never");
-            doc.put("signals", false);
-            Files.writeString(config, Jsons.write(doc));
-            demo = Demo.openForTest(config.toAbsolutePath().toString(), port);
+            demo = DemoProcess.start(config(provider, origin), port);
             Browser[] browsers = new Browser[USERS];
             for (int i = 0; i < USERS; i++) browsers[i] = new Browser(origin, provider, "person-" + i);
 
@@ -136,11 +116,85 @@ class ConcurrencyDemoTest {
             assertTrue(ms < 300L * (USERS - 1) / 2, "seven sign-ins that each wait 300 ms took " + ms + " ms");
             for (int i = 1; i < USERS; i++) assertEquals("Signed in as person-" + i, browsers[i].get("/").heading());
         } finally {
-            if (demo != null) demo.stop(0);
-            Demo.resetForTest();
+            if (demo != null) demo.close();
             provider.close();
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * Two sign-ins that finish at once in one brand-new browser (the
+     * provider's page answered twice for one /login, so two codes carry the
+     * same state): the browser ends with ONE session. The second callback is
+     * refused before its code is exchanged, so it leaves no session behind.
+     * And a sign-in in a browser that already has a session ends the old one.
+     */
+    @Test
+    void concurrencyTwoSignInsFinishingAtOnceInOneBrowserLeaveOneSession() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool();
+        Provider provider = Provider.start();
+        DemoProcess demo = null;
+        try {
+            int port = DemoProcess.freePort();
+            String origin = "http://127.0.0.1:" + port;
+            demo = DemoProcess.start(config(provider, origin), port);
+            for (int round = 0; round < 5; round++) {
+                Browser browser = new Browser(origin, provider, "twice-" + round);
+                Page login = browser.get("/login");
+                assertEquals(302, login.status, login.body);
+                String txn = login.cookie("oidc_txn");
+                String first = browser.authorize(login.header("location"));
+                String second = browser.authorize(login.header("location"));
+                int tokensBefore = provider.tokenRequests.get();
+                List<Callable<Page>> callbacks = new ArrayList<>();
+                for (String callback : List.of(first, second)) callbacks.add(() -> browser.callback(callback, txn));
+                List<Page> done = together(pool, callbacks);
+                List<String> sessions = new ArrayList<>();
+                int refused = 0;
+                for (Page page : done) {
+                    if (page.status == 303 && !page.cookie("oidc_session").isEmpty()) sessions.add(page.cookie("oidc_session"));
+                    else if (page.status == 400) refused++;
+                }
+                assertEquals(1, sessions.size(), "round " + round + ": one browser, one session (" + done.get(0).status + ", " + done.get(1).status + ")");
+                assertEquals(1, refused, "round " + round + ": the second callback is refused");
+                assertEquals(1, provider.tokenRequests.get() - tokensBefore, "round " + round + ": only one code was exchanged");
+                browser.session = sessions.get(0);
+                assertEquals("Signed in as twice-" + round, browser.get("/").heading());
+
+                // Signing in again in the same browser replaces the session.
+                String old = browser.session;
+                browser.signIn();
+                assertTrue(!old.equals(browser.session), "a new session");
+                assertEquals("Signed in as twice-" + round, browser.get("/").heading());
+                String kept = browser.session;
+                browser.session = old;
+                assertFalse(browser.get("/").heading().startsWith("Signed in"), "round " + round + ": the replaced session was ended");
+                browser.session = kept;
+            }
+        } finally {
+            if (demo != null) demo.close();
+            provider.close();
+            pool.shutdownNow();
+        }
+    }
+
+    static Path config(Provider provider, String origin) throws Exception {
+        Path dir = Files.createTempDirectory("oidc-demo-concurrency-");
+        Path config = dir.resolve("oidc.json");
+        Map<String, Object> doc = new LinkedHashMap<>();
+        doc.put("metadataUrl", provider.origin + "/.well-known/openid-configuration");
+        doc.put("clientId", CLIENT);
+        doc.put("clientSecret", SECRET);
+        doc.put("redirectUri", origin + "/callback");
+        doc.put("postLogoutRedirectUri", origin + "/");
+        doc.put("scopes", "openid profile email");
+        doc.put("tokenEndpointAuthMethod", "client_secret_basic");
+        doc.put("allowInsecure", true);
+        doc.put("par", "never");
+        doc.put("dpop", "never");
+        doc.put("signals", false);
+        Files.writeString(config, Jsons.write(doc));
+        return config;
     }
 
     static <T> List<T> together(ExecutorService pool, List<Callable<T>> tasks) throws Exception {
@@ -175,14 +229,25 @@ class ConcurrencyDemoTest {
             Page login = get("/login");
             assertEquals(302, login.status, login.body);
             String txn = login.cookie("oidc_txn");
-            Page back = fetch("GET", login.header("location"), "who=" + person);
-            assertEquals(302, back.status, back.body);
-            URI callback = URI.create(back.header("location"));
-            Page done = fetch("GET", origin + callback.getRawPath() + "?" + callback.getRawQuery(), "oidc_txn=" + txn);
+            Page done = callback(authorize(login.header("location")), txn);
             assertEquals(303, done.status, done.body);
             session = done.cookie("oidc_session");
             assertFalse(session.isEmpty());
             return session;
+        }
+
+        /** The provider's page: where it sends the browser back to. */
+        String authorize(String url) throws Exception {
+            Page back = fetch("GET", url, "who=" + person);
+            assertEquals(302, back.status, back.body);
+            return back.header("location");
+        }
+
+        /** The callback, with the cookies a browser sends there: the transaction and any session. */
+        Page callback(String location, String txn) throws Exception {
+            URI callback = URI.create(location);
+            String cookies = "oidc_txn=" + txn + (session.isEmpty() ? "" : "; oidc_session=" + session);
+            return fetch("GET", origin + callback.getRawPath() + "?" + callback.getRawQuery(), cookies);
         }
 
         Page get(String path) throws Exception {
@@ -232,6 +297,7 @@ class ConcurrencyDemoTest {
     private static final class Provider {
         final String origin;
         final AtomicInteger discoveries = new AtomicInteger();
+        final AtomicInteger tokenRequests = new AtomicInteger();
         volatile long discoveryDelayMs;
         volatile long tokenDelayMs;
         private final HttpServer server;
@@ -336,6 +402,7 @@ class ConcurrencyDemoTest {
                     return;
                 }
                 if ("/token".equals(path) && "POST".equals(exchange.getRequestMethod())) {
+                    tokenRequests.incrementAndGet();
                     if (tokenDelayMs > 0) Thread.sleep(tokenDelayMs);
                     String expected = "Basic " + Base64.getEncoder().encodeToString((CLIENT + ":" + SECRET).getBytes(StandardCharsets.UTF_8));
                     if (!expected.equals(exchange.getRequestHeaders().getFirst("authorization"))) {

@@ -41,6 +41,11 @@ public final class Demo {
     private static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
     private static final List<Map<String, String>> LIVE_EVENTS = new CopyOnWriteArrayList<>();
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** How long a sign-in started at /login may take to come back to /callback. */
+    private static final long TXN_LIFETIME_MS = 600_000;
+    /** The state of every transaction that reached /callback, until it expires. */
+    private static final Map<String, Long> USED_STATES = new ConcurrentHashMap<>();
+    private static final int MAX_PENDING_STATES = 100_000;
     private static volatile RelyingParty rp;
     private static volatile String receiverState = "";
     private static volatile SignalsReceiver receiver;
@@ -286,6 +291,7 @@ public final class Demo {
         RelyingParty.Transaction request = rp().authorize(options);
         Map<String, Object> txn = new LinkedHashMap<>();
         txn.put("state", request.state);
+        txn.put("exp", System.currentTimeMillis() + TXN_LIFETIME_MS);
         txn.put("nonce", request.nonce);
         txn.put("codeVerifier", request.codeVerifier);
         txn.put("redirectUri", request.redirectUri);
@@ -300,6 +306,13 @@ public final class Demo {
         String clear = cookie("oidc_txn", "", "/callback", 0);
         try {
             if (txn == null) throw new OidcError("validation", "this callback is not a sign-in this browser started");
+            if (!(txn.get("exp") instanceof Number exp) || exp.longValue() < System.currentTimeMillis()) {
+                throw new OidcError("validation", "this sign-in took too long; start again");
+            }
+            // One sign-in, one session: a second callback for the same
+            // transaction (the provider's page opened twice, a reload) is
+            // refused before its code is exchanged, so it makes no session.
+            consumeState(String.valueOf(txn.get("state")), exp.longValue());
             RelyingParty.Transaction transaction = new RelyingParty.Transaction();
             transaction.state = String.valueOf(txn.get("state"));
             transaction.nonce = String.valueOf(txn.get("nonce"));
@@ -311,6 +324,9 @@ public final class Demo {
             // identifier as the local session (its session cache).
             RelyingParty.Login login = party.complete(query, transaction, sid);
             SESSIONS.put(sid, new Session(sid, login, System.currentTimeMillis() + 8L * 3600 * 1000));
+            // The browser keeps one session: the one this sign-in replaces ends.
+            String replaced = cookies(exchange).get("oidc_session");
+            if (replaced != null && !replaced.equals(sid)) endSession(replaced);
             if (receiver != null) receiver.track(MemorySessionIndex.trackedFromLogin(sid, login, null));
             redirect(exchange, 303, "/", List.of(clear, cookie("oidc_session", sid, "/", 8 * 3600)));
         } catch (Exception err) {
@@ -323,12 +339,31 @@ public final class Demo {
 
     private static void logout(HttpExchange exchange) throws IOException {
         Session session = session(exchange);
-        if (session != null) {
-            SESSIONS.remove(session.id);
-            if (rp != null) rp.removeSession(session.id);
-            if (receiver != null) receiver.untrack(session.id);
-        }
+        if (session != null) endSession(session.id);
         redirect(exchange, 303, "/", List.of(cookie("oidc_session", "", "/", 0)));
+    }
+
+    /** Ends a local session: its entry, its cached tokens, and the receiver's tracking of it. */
+    private static void endSession(String sid) {
+        if (SESSIONS.remove(sid) == null) return;
+        RelyingParty party = rp;
+        if (party != null) party.removeSession(sid);
+        SignalsReceiver signals = receiver;
+        if (signals != null) signals.untrack(sid);
+    }
+
+    /**
+     * Records a transaction's state as used, once. Entries are kept until the
+     * transaction expires; past {@link #MAX_PENDING_STATES} live entries a new
+     * sign-in is refused rather than letting the record grow without bound.
+     */
+    private static void consumeState(String state, long expiresAt) {
+        long now = System.currentTimeMillis();
+        if (USED_STATES.size() >= MAX_PENDING_STATES) USED_STATES.values().removeIf(until -> until < now);
+        if (USED_STATES.size() >= MAX_PENDING_STATES) throw new OidcError("validation", "too many sign-ins are in progress; try again");
+        if (USED_STATES.putIfAbsent(state, expiresAt) != null) {
+            throw new OidcError("validation", "this sign-in was already completed");
+        }
     }
 
     /** Held while the relying party (and its receiver) is built, so it is built once. */
@@ -701,54 +736,6 @@ public final class Demo {
         byte[] buf = new byte[32];
         new SecureRandom().nextBytes(buf);
         return buf;
-    }
-
-    /**
-     * Starts the demo on loopback for a unit test. The caller stops the
-     * server and then calls {@link #resetForTest()}.
-     */
-    static HttpServer openForTest(String config, int port) throws IOException {
-        resetForTest();
-        configPath = config;
-        publicUrl = "http://127.0.0.1:" + port;
-        secureCookies = true;
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
-        server.createContext("/", Demo::route);
-        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
-            Thread thread = new Thread(runnable, "demo-test");
-            thread.setDaemon(true);
-            return thread;
-        }));
-        server.start();
-        return server;
-    }
-
-    /** Drops the relying party, the receiver and every local session. */
-    static void resetForTest() {
-        if (receiver != null) {
-            try {
-                receiver.stop();
-            } catch (RuntimeException err) {
-                Caught.error(err);
-            }
-            receiver = null;
-        }
-        if (rp != null && rp.pep() != null) {
-            try {
-                rp.pep().stop();
-            } catch (RuntimeException err) {
-                Caught.error(err);
-            }
-            try {
-                rp.pep().close();
-            } catch (RuntimeException err) {
-                Caught.error(err);
-            }
-        }
-        rp = null;
-        receiverState = "";
-        SESSIONS.clear();
-        LIVE_EVENTS.clear();
     }
 
     private static final class Session {
