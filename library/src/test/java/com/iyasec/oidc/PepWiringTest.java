@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
+import com.iyasec.oidc.ssf.SignalsReceiver;
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
 import com.iyasec.pep.Mode;
 import com.iyasec.pep.Pep;
 import com.iyasec.pep.PepConfig;
@@ -91,6 +94,43 @@ class PepWiringTest {
         metadata.put("dpop_signing_alg_values_supported", List.of("ES256"));
         OidcError sameDpop = assertThrows(OidcError.class, () -> RelyingParty.create(asDpop));
         assertEquals("pep.assertionKey is the DPoP key; the PEP needs a key of its own", sameDpop.getMessage());
+    }
+
+    @Test
+    void decideWithNoSectionIsUnavailableAndDoesNotThrow() {
+        RelyingParty plain = RelyingParty.create(party(null));
+        Decision decision = plain.decide(login("0b6e-uuid", "alice"), Access.of("read", "order", "42"));
+        assertEquals(Decision.Kind.UNAVAILABLE, decision.kind());
+        assertEquals(403, decision.httpStatus());
+        assertFalse(decision.isPermit());
+        assertEquals("no pep section is configured", decision.why());
+        Decision withUserinfo = plain.decide(login("0b6e-uuid", "alice"), Access.of("read", "order", "42"), Map.of("email", "a@x.test"));
+        assertEquals(403, withUserinfo.httpStatus());
+    }
+
+    @Test
+    void theReceiversTlsClientKeyMustDifferFromThePepKey() throws Exception {
+        String pem = pemOf(ec());
+        Path file = Files.createTempFile("oidc-pep-tls-", ".pem");
+        file.toFile().deleteOnExit();
+        Files.writeString(file, pem);
+        RelyingParty rp = RelyingParty.create(party(section(file)));
+        OidcError same = assertThrows(OidcError.class, () -> SignalsReceiver.builder("https://idp.example", (ids, event) -> { })
+                .relyingParty(rp)
+                .tls(Map.of("cert", "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", "key", pem))
+                .build());
+        assertEquals("config", same.code);
+        assertEquals("pep.assertionKey is the Shared Signals TLS client key; the PEP needs a key of its own", same.getMessage());
+        // A key of its own is accepted; building sends nothing.
+        SignalsReceiver.builder("https://idp.example", (ids, event) -> { })
+                .relyingParty(rp)
+                .tls(Map.of("cert", "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", "key", pemOf(ec())))
+                .build();
+        // Without a PEP there is nothing to compare.
+        SignalsReceiver.builder("https://idp.example", (ids, event) -> { })
+                .relyingParty(RelyingParty.create(party(null)))
+                .tls(Map.of("key", pem))
+                .build();
     }
 
     @Test

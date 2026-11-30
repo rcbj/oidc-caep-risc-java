@@ -11,6 +11,7 @@ import com.iyasec.oidc.PepWiring;
 import com.iyasec.oidc.RelyingParty;
 import com.iyasec.pep.EventStream;
 import com.iyasec.pep.Pep;
+import com.iyasec.pep.key.SigningKey;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -71,6 +72,7 @@ public final class SignalsReceiver {
         this.transmitter = builder.transmitter.replaceAll("/+$", "");
         this.onEnd = builder.onEnd;
         this.tls = builder.tls == null ? Map.of() : builder.tls;
+        refuseThePepKey(builder.relyingParty, this.tls);
         this.headers = builder.headers;
         this.transport = builder.transport;
         this.relyingParty = builder.relyingParty;
@@ -93,6 +95,21 @@ public final class SignalsReceiver {
                 Object payload = event.get("payload");
                 pep.onPolicyEvent(Jsons.MAPPER.valueToTree(payload == null ? Map.of() : payload));
             });
+        }
+    }
+
+    /**
+     * The TLS client key is one of the application's keys, and the PEP needs
+     * a key of its own, as {@code PepWiring} holds for the
+     * {@code private_key_jwt} and DPoP keys.
+     */
+    private static void refuseThePepKey(RelyingParty relyingParty, Map<String, String> tls) {
+        Pep pep = relyingParty == null ? null : relyingParty.pep();
+        String key = tls.get("key");
+        if (pep == null || key == null || key.isEmpty()) return;
+        String thumb = pep.keyThumbprint();
+        if (thumb != null && thumb.equals(SigningKey.pemThumbprint(key))) {
+            throw new OidcError("config", "pep.assertionKey is the Shared Signals TLS client key; the PEP needs a key of its own");
         }
     }
 

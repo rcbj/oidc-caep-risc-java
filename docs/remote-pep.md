@@ -195,7 +195,7 @@ Only the properties the catalogue declares are sent.
 
 **Signed out.** This library's session store holds `SessionTokens`, not the sign-in's claims, so there is no `decideSession`. Ask whether the person is signed in (the demo answers 401, heading `Sign in first`) before you call `decide`. A session the receiver has ended is gone from the demo's own session, and the next request is that 401.
 
-**Without a `pep` section**, `rp.pep()` is null and `decide` throws `OidcError` with code `config` and message `no pep section is configured`. Nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide` and does not construct a `Decision`.
+**Without a `pep` section**, `rp.pep()` is null and `decide` returns an `Unavailable` decision (`httpStatus()` 403) whose reason is `no pep section is configured`. It does not throw, and nothing permits by default. The demo answers 403, heading `Not allowed`, body `No decision could be asked for.`, and does not call `decide` and does not construct a `Decision`.
 
 **`pep.decide` never throws.** No policy held, a service that can't be reached or answers badly, or an engine fault is a non-permit (`httpStatus()` 403).
 
