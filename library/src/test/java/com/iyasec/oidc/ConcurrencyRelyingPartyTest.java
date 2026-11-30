@@ -180,22 +180,43 @@ class ConcurrencyRelyingPartyTest {
         }
     }
 
-    /** Finding 11: the JWKS is fetched once, and a refresh after a failed signature once. */
+    /**
+     * Finding 11: sixteen sign-ins completing at once fetch the JWKS once, and
+     * after the provider rotates its key, sixteen more refresh it once.
+     */
     @Test
     void concurrencyTheJwksIsFetchedOnceAndRefreshedOnce() throws Exception {
         RelyingPartyTest.stub.jwksDelayMs = 100;
         RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
         int before = RelyingPartyTest.stub.jwksHits.get();
-        List<Callable<List<Map<String, Object>>>> tasks = new ArrayList<>();
-        for (int i = 0; i < 16; i++) tasks.add(rp::keys);
-        List<List<Map<String, Object>>> got = together(tasks);
-        assertEquals(1, RelyingPartyTest.stub.jwksHits.get() - before, "one JWKS fetch for 16 callers");
-        List<Map<String, Object>> stale = got.get(0);
-        for (List<Map<String, Object>> keys : got) assertTrue(keys == stale, "every caller sees the one published list");
-        List<Callable<List<Map<String, Object>>>> refreshes = new ArrayList<>();
-        for (int i = 0; i < 16; i++) refreshes.add(() -> rp.refreshKeys(stale));
-        together(refreshes);
-        assertEquals(2, RelyingPartyTest.stub.jwksHits.get() - before, "one refresh for 16 callers that saw the same stale keys");
+        together(completions(rp, "jwks-a", 16));
+        assertEquals(1, RelyingPartyTest.stub.jwksHits.get() - before, "one JWKS fetch for 16 sign-ins");
+        java.security.KeyPair keys = RelyingPartyTest.providerKeys;
+        Map<String, Object> jwk = RelyingPartyTest.providerJwk;
+        try {
+            RelyingPartyTest.providerKeys = RelyingPartyTest.rsa();
+            RelyingPartyTest.providerJwk = RelyingPartyTest.jwk((java.security.interfaces.RSAPublicKey) RelyingPartyTest.providerKeys.getPublic(), "op");
+            List<String> subjects = together(completions(rp, "jwks-b", 16));
+            for (int i = 0; i < 16; i++) assertEquals("jwks-b-" + i, subjects.get(i));
+            assertEquals(2, RelyingPartyTest.stub.jwksHits.get() - before, "one refresh for 16 sign-ins signed with the new key");
+        } finally {
+            RelyingPartyTest.providerKeys = keys;
+            RelyingPartyTest.providerJwk = jwk;
+        }
+    }
+
+    /** Sign-ins started one by one, to be completed together: each returns its subject. */
+    static List<Callable<String>> completions(RelyingParty rp, String prefix, int count) throws Exception {
+        List<Callable<String>> tasks = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            RelyingParty.AuthorizeOptions options = new RelyingParty.AuthorizeOptions();
+            options.loginHint = prefix + "-" + i;
+            RelyingParty.Transaction request = rp.authorize(options);
+            Map<String, String> query = RelyingPartyTest.query(RelyingPartyTest.manual(request.url).location());
+            String sid = "s-" + prefix + "-" + i;
+            tasks.add(() -> rp.complete(query, request, sid).subject);
+        }
+        return tasks;
     }
 
     /** Sign-ins, refreshes and sign-outs of many sessions at once lose and cross nothing. */

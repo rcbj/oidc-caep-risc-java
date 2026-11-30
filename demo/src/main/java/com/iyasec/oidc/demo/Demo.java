@@ -340,7 +340,7 @@ public final class Demo {
      * retried on the next request; RP_LOCK makes concurrent first requests
      * build one relying party and start one receiver, not one each.
      */
-    static RelyingParty rp() {
+    private static RelyingParty rp() {
         RelyingParty ready = rp;
         if (ready != null) return ready;
         synchronized (RP_LOCK) {

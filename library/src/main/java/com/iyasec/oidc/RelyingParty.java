@@ -728,7 +728,7 @@ public final class RelyingParty {
     }
 
     /** The cached keys, fetched once when there are none. */
-    List<Map<String, Object>> keys() {
+    private List<Map<String, Object>> keys() {
         List<Map<String, Object>> current = jwks;
         if (current != null) return current;
         synchronized (jwksLock) {
@@ -742,7 +742,7 @@ public final class RelyingParty {
      * signature, unless another thread already replaced {@code stale}: then
      * its keys are used, and the provider is asked once, not once per thread.
      */
-    List<Map<String, Object>> refreshKeys(List<Map<String, Object>> stale) {
+    private List<Map<String, Object>> refreshKeys(List<Map<String, Object>> stale) {
         synchronized (jwksLock) {
             if (jwks != null && jwks != stale) return jwks;
             jwks = List.copyOf(IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls()));
