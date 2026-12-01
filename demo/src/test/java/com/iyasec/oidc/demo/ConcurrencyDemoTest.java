@@ -51,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * person (named by a cookie the browser sends to the provider).
  */
 class ConcurrencyDemoTest {
-    private static final String CLIENT = "oidc-caep-risc-demo";
+    private static final String CLIENT = "oidc-caep-risc-java-demo";
     private static final String SECRET = "demo-secret";
     private static final int USERS = 8;
 
