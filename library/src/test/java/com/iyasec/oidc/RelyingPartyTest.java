@@ -47,7 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** The confidential client against a stub OpenID Provider. */
 class RelyingPartyTest {
-    static final String CLIENT = "oidc-caep-risc-demo";
+    static final String CLIENT = "oidc-caep-risc-java-demo";
     static final String SECRET = "test-secret";
     static final String SCOPES = "openid profile email offline_access ssf.read ssf.manage";
     static KeyPair providerKeys;

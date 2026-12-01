@@ -63,7 +63,7 @@ class DemoPepTest {
     private static final String DENIED = "oidc-demo-denied";
     private static final String NO_ATTR1 = "oidc-demo-no-attr1";
     private static final String ACR = "urn:example:mfa";
-    private static final String CLIENT = "oidc-caep-risc-demo";
+    private static final String CLIENT = "oidc-caep-risc-java-demo";
     private static final String SECRET = "demo-secret";
 
     @Test
