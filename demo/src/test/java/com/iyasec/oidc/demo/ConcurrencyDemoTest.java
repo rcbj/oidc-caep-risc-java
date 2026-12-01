@@ -85,7 +85,11 @@ class ConcurrencyDemoTest {
                     Page home = browser.get("/");
                     Page status = browser.get("/live-status");
                     Map<String, Object> live = Jsons.map(Jsons.read(status.body));
-                    return home.heading() + "|" + live.get("subject");
+                    String tabs = home.body.contains("role=\"tablist\"")
+                            && home.body.contains(">Identity</a>")
+                            && home.body.contains("CAEP &amp; RISC events")
+                            && home.body.contains(">Policy enforcement</a>") ? "" : " missing-tabs";
+                    return home.heading() + tabs + "|" + live.get("subject");
                 });
             }
             List<String> seen = together(pool, homes);

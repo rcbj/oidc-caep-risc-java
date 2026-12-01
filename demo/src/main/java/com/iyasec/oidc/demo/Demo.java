@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 
-/** Demo. GET /healthz, GET /live-status, GET /, GET /login, GET /callback, POST /logout, and the PEP's /attribute-protected and /orders/&lt;id&gt;. */
+/** Demo. GET /healthz, GET /live-status, GET /, GET /login, GET /callback, POST /logout, POST /signals/verify, and the PEP's /attribute-protected and /orders/&lt;id&gt;. */
 public final class Demo {
     private static final Path ROOT = Path.of("").toAbsolutePath();
     private static final byte[] SECRET = secret();
@@ -130,6 +130,10 @@ public final class Demo {
                 logout(exchange);
                 return;
             }
+            if ("/signals/verify".equals(path) && "POST".equals(method)) {
+                verifySignals(exchange);
+                return;
+            }
             if ("/attribute-protected".equals(path)) {
                 attributeProtected(exchange);
                 return;
@@ -165,20 +169,9 @@ public final class Demo {
         }
         if (session != null) {
             RelyingParty.Login login = session.login;
-            // The username claim, not the subject: iya-sts's PIP and this
-            // heading both name the person by their username.
-            String who = displayName(login);
-            StringBuilder rows = new StringBuilder();
-            row(rows, "Subject", login.subject);
-            row(rows, "Issuer", login.issuer);
-            row(rows, "Email", login.email);
-            row(rows, "Name", login.name);
-            row(rows, "Username", usernameOf(login));
-            row(rows, "Token type", login.tokenType);
-            row(rows, "UserInfo", userinfo(party, session));
-            String body = "<h1>Signed in as " + esc(who) + "</h1><p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p><table class=\"facts\">" + rows
-                    + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p><p><small>Shared Signals: "
-                    + esc(receiverState) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+            Map<String, String> asked = query(exchange.getRequestURI().getRawQuery());
+            // UserInfo is fetched for the identity tab the same way it was on the single page.
+            String body = signedInHtml(login, userinfo(party, session), asked.get("tab"), asked.get("verify"));
             send(exchange, 200, pageFor("Signed in", body, login), "text/html; charset=utf-8", null);
             return;
         }
@@ -335,6 +328,26 @@ public final class Demo {
             send(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p class=\"problem\">" + esc(what) + "</p><p><a href=\"/\">Start again</a></p>"),
                     "text/html; charset=utf-8", List.of(clear));
         }
+    }
+
+    /** POST /signals/verify. Asks the receiver for a verification event, then returns to the events tab. */
+    private static void verifySignals(HttpExchange exchange) throws IOException {
+        if (session(exchange) == null) {
+            redirect(exchange, 303, "/", null);
+            return;
+        }
+        String outcome = "failed";
+        SignalsReceiver current = receiver;
+        if (current != null) {
+            try {
+                current.verify(random());
+                outcome = "sent";
+            } catch (RuntimeException err) {
+                Caught.error(err);
+                System.err.println("ssf: verification request refused: " + err.getMessage());
+            }
+        }
+        redirect(exchange, 303, "/?tab=events&verify=" + outcome, null);
     }
 
     private static void logout(HttpExchange exchange) throws IOException {
@@ -637,6 +650,118 @@ public final class Demo {
         if (cookies != null) cookies.forEach(cookie -> headers.add("set-cookie", cookie));
         exchange.sendResponseHeaders(status, 0);
         exchange.close();
+    }
+
+    private static final List<String> PEP_KEYS = List.of(
+            "name", "mode", "application", "registered", "running", "holdsPolicy",
+            "policyCount", "syncToken", "eventStream", "eventsReceived",
+            "decisions", "allowed", "refused", "denied", "unavailable", "lastError", "error");
+
+    /**
+     * The signed-in home: the identity facts, then the three section tabs.
+     * {@code tab} is {@code identity}, {@code events}, or {@code pep}.
+     */
+    static String signedInHtml(RelyingParty.Login login, String userinfoText, String tab, String verify) {
+        String active = "events".equals(tab) || "pep".equals(tab) ? tab : "identity";
+        StringBuilder rows = new StringBuilder();
+        row(rows, "Subject", login.subject);
+        row(rows, "Issuer", login.issuer);
+        row(rows, "Email", login.email);
+        row(rows, "Name", login.name);
+        row(rows, "Username", usernameOf(login));
+        row(rows, "Token type", login.tokenType);
+        row(rows, "UserInfo", userinfoText);
+        String identity = "<table class=\"facts\">" + rows
+                + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p>";
+        List<Map<String, String>> events = List.copyOf(LIVE_EVENTS);
+        String panel = "events".equals(active) ? eventsPanel(events, receiverState, verify)
+                : "pep".equals(active) ? policyPanel(pepStatusMap()) : identity;
+        return "<h1>Signed in as " + esc(displayName(login)) + "</h1>"
+                + "<p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p>"
+                + tabs("", active, events.size())
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + active + "\">" + panel + "</div>"
+                + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+    }
+
+    static String tabs(String base, String active, int count) {
+        String root = base == null ? "" : base;
+        String shown = count <= 0 ? "" : String.valueOf(count);
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+                + tab(root, "identity", "Identity", active)
+                + tab(root, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab(root, "pep", "Policy enforcement", active)
+                + "</nav>";
+    }
+
+    private static String tab(String base, String name, String label, String active) {
+        boolean on = name.equals(active);
+        String current = on ? " aria-current=\"page\"" : "";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"" + base + "/?tab=" + name + "\" aria-selected=\"" + on + "\"" + current + ">" + label + "</a>";
+    }
+
+    static String eventsPanel(List<Map<String, String>> events, String state, String verify) {
+        StringBuilder items = new StringBuilder();
+        if (events != null) {
+            for (int i = events.size() - 1; i >= 0; i--) {
+                Map<String, String> event = events.get(i);
+                String type = event.get("type") == null ? "" : event.get("type");
+                String jti = event.get("jti") == null ? "" : event.get("jti");
+                items.append("<li class=\"log-item\"><p>").append(esc(type)).append("</p><p><small>jti ").append(esc(jti)).append("</small></p></li>");
+            }
+        }
+        String empty = items.length() == 0 ? "<p class=\"empty\">No CAEP or RISC event yet.</p>" : "";
+        return verifyNotice(verify)
+                + "<p><small>Shared Signals: " + esc(state) + "</small></p>"
+                + "<form method=\"post\" action=\"/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>"
+                + "<ol class=\"log\" id=\"log\">" + items + "</ol>" + empty;
+    }
+
+    /** The note after a verification request. Not the phrase the button would be mistaken for. */
+    static String verifyNotice(String verify) {
+        if ("sent".equals(verify)) {
+            return "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+        }
+        if ("failed".equals(verify)) return "<p class=\"problem\">The transmitter refused the verification request.</p>";
+        return "";
+    }
+
+    /** The embedded PEP's status, the same object {@code /live-status} writes, or null when none is configured. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> pepStatusMap() {
+        RelyingParty party = rp;
+        if (party == null || party.pep() == null) return null;
+        try {
+            Object raw = Jsons.MAPPER.convertValue(party.pep().status(), Map.class);
+            if (!(raw instanceof Map<?, ?> map)) return Map.of("error", "status could not be read");
+            Map<String, Object> out = new LinkedHashMap<>();
+            map.forEach((key, value) -> out.put(String.valueOf(key), value));
+            return out;
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return Map.of("error", "status could not be read");
+        }
+    }
+
+    static String policyPanel(Map<String, ?> status) {
+        if (status == null) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2><table class=\"facts\">" + pepRows(status) + "</table>";
+    }
+
+    static String pepRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        for (String key : PEP_KEYS) {
+            if (status == null || !status.containsKey(key) || status.get(key) == null) continue;
+            rows.append("<tr><th>").append(esc(key)).append("</th><td>").append(esc(factText(status.get(key)))).append("</td></tr>");
+        }
+        return rows.toString();
+    }
+
+    static String factText(Object value) {
+        if (value instanceof Number number) {
+            double n = number.doubleValue();
+            if (!Double.isInfinite(n) && n == Math.rint(n)) return Long.toString(number.longValue());
+        }
+        return String.valueOf(value == null ? "" : value);
     }
 
     private static byte[] page(String title, String body) {

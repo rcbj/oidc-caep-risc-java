@@ -297,6 +297,8 @@ class DemoPepTest {
             Page home = call("GET", "/", cookie);
             assertEquals("Signed in as " + user, home.heading(), home.body);
             assertFalse(home.body.contains("Signed in as sub-"), home.body);
+            assertTrue(home.body.contains("role=\"tablist\""), home.body);
+            assertTrue(home.body.contains(">Identity</a>") && home.body.contains("CAEP &amp; RISC events") && home.body.contains(">Policy enforcement</a>"), home.body);
             return cookie;
         }
 
