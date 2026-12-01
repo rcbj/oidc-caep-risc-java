@@ -133,7 +133,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 A `pep` section without the package on the classpath is refused by `RelyingParty.create` with `OidcError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSupport.available()` says whether it is there. `decide`, `decideSession` and `pep()` name the package's types, so call them only in an application that has it.
 
-The package is not on Maven Central yet. The image's test stage and its build stage fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`1bcff484fec3311e4320ff3cab296fecb02c3cb4`, in `Dockerfile`), never a branch, and install it before `mvn`, so the PEP tests always run. `NoPepClasspathTest` loads the library without the package and checks both halves. Do not merge this library's PEP work to `main` until `iya-pep` is on Maven Central. `develop` may be ahead of `main`.
+The package is not on Maven Central yet. The image's test stage and its build stage fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`cb22031ddd7e9186eea225ad330fb4047edb85c6`, in `Dockerfile`), never a branch, and install it before `mvn`, so the PEP tests always run. `NoPepClasspathTest` loads the library without the package and checks both halves. Do not merge this library's PEP work to `main` until `iya-pep` is on Maven Central. `develop` may be ahead of `main`.
 
 A section that names no `mode` is `local`. Both modes are in the one dependency.
 
