@@ -125,25 +125,21 @@ class DemoFlowTest {
 
     private static void requireCounts(String body, int decisions, int allowed, int refused) {
         for (String part : List.of(
-                "<th>decisions</th><td>" + decisions + "</td>",
-                "<th>allowed</th><td>" + allowed + "</td>",
-                "<th>refused</th><td>" + refused + "</td>",
-                "<th>holdsPolicy</th><td>true</td>",
-                "<th>policyCount</th><td>1</td>",
-                "<th>name</th><td>" + PEP + "</td>")) {
+                "<th>Decisions</th><td>" + decisions + "</td>",
+                "<th>Allowed</th><td>" + allowed + "</td>",
+                "<th>Denied</th><td>" + refused + "</td>",
+                "<th>Policies held</th><td>1</td>",
+                "<th>Name</th><td>" + PEP + "</td>",
+                "<th>Mode</th><td>local</td>")) {
             assertTrue(body.contains(part), "missing " + part + " in " + body);
         }
         assertNoLastError(body);
     }
 
-    /** An empty lastError row is absent or blank. A set error fails the flow. */
+    /** An empty lastError leaves the problems pane out. A set error fails the flow. */
     private static void assertNoLastError(String body) {
-        String needle = "<th>lastError</th><td>";
-        int at = body.indexOf(needle);
-        if (at < 0) return;
-        int end = body.indexOf("</td>", at);
-        String value = end < 0 ? body.substring(at) : body.substring(at + needle.length(), end);
-        assertTrue(value.isEmpty(), "lastError " + value);
+        assertTrue(!body.contains("id=\"pep-problems\""), body);
+        assertTrue(!body.contains("<th>lastError</th>"), body);
     }
 
     private static int countOf(String body, String needle) {

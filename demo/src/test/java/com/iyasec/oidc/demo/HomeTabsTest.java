@@ -58,13 +58,20 @@ class HomeTabsTest {
         status.put("allowed", 3);
         status.put("refused", 1);
         String panel = Demo.policyPanel(status);
-        assertTrue(panel.contains("<h2>Policy enforcement</h2><table class=\"facts\">"), panel);
-        assertTrue(panel.contains("<th>decisions</th><td>4</td>"), panel);
-        assertTrue(panel.contains("<th>allowed</th><td>3</td>"), panel);
-        assertTrue(panel.contains("<th>refused</th><td>1</td>"), panel);
+        assertTrue(panel.startsWith("<h2>Policy enforcement</h2><details class=\"card pane\" id=\"pep-decisions\" open>"), panel);
+        assertTrue(panel.contains("id=\"pep-decisions\""), panel);
+        assertTrue(panel.contains("id=\"pep-cached-policy\""), panel);
+        assertTrue(panel.contains("id=\"pep-the-pep\""), panel);
+        assertTrue(panel.contains("id=\"pep-control-plane\""), panel);
+        assertTrue(panel.contains("<th>Decisions</th><td>4</td>"), panel);
+        assertTrue(panel.contains("<th>Allowed</th><td>3</td>"), panel);
+        assertTrue(panel.contains("<th>Denied</th><td>1</td>"), panel);
+        assertTrue(panel.contains("<th>Policies held</th><td>— (central mode: iya-sts decides)</td>"), panel);
         assertFalse(panel.contains("No policy enforcement point is configured."), panel);
         String unread = Demo.policyPanel(Map.of("error", "status could not be read"));
-        assertTrue(unread.contains("<th>error</th><td>status could not be read</td>"), unread);
+        assertTrue(unread.contains("id=\"pep-problems\""), unread);
+        assertTrue(unread.contains("<p class=\"problem\">status could not be read</p>"), unread);
+        assertTrue(unread.contains("id=\"pep-decisions\""), unread);
         assertFalse(unread.contains("No policy enforcement point is configured."), unread);
     }
 

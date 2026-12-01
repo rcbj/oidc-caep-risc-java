@@ -29,6 +29,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -652,11 +653,6 @@ public final class Demo {
         exchange.close();
     }
 
-    private static final List<String> PEP_KEYS = List.of(
-            "name", "mode", "application", "registered", "running", "holdsPolicy",
-            "policyCount", "syncToken", "eventStream", "eventsReceived",
-            "decisions", "allowed", "refused", "denied", "unavailable", "lastError", "error");
-
     /**
      * The signed-in home: the identity facts, then the three section tabs.
      * {@code tab} is {@code identity}, {@code events}, or {@code pep}.
@@ -744,24 +740,174 @@ public final class Demo {
 
     static String policyPanel(Map<String, ?> status) {
         if (status == null) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
-        return "<h2>Policy enforcement</h2><table class=\"facts\">" + pepRows(status) + "</table>";
+        return "<h2>Policy enforcement</h2>" + pepRows(status);
     }
 
+    /** Four panes from the full PEP status. Denied is {@code refused}, not refused plus unavailable. */
     static String pepRows(Map<String, ?> status) {
-        StringBuilder rows = new StringBuilder();
-        for (String key : PEP_KEYS) {
-            if (status == null || !status.containsKey(key) || status.get(key) == null) continue;
-            rows.append("<tr><th>").append(esc(key)).append("</th><td>").append(esc(factText(status.get(key)))).append("</td></tr>");
+        if (status == null) return "";
+        StringBuilder out = new StringBuilder();
+        String problem = problemText(status.get("lastError"));
+        if (problem == null) problem = problemText(status.get("error"));
+        if (problem != null) {
+            out.append("<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">")
+                    .append(esc(problem)).append("</p></details>");
         }
+        boolean local = localMode(status.get("mode"));
+        out.append(pane("pep-decisions", "Decisions", decisionRows(status, local)));
+        out.append(pane("pep-cached-policy", "Cached policy", cachedPolicyRows(status, local)));
+        out.append(pane("pep-the-pep", "The PEP", thePepRows(status)));
+        out.append(pane("pep-control-plane", "Control plane", controlRows(status)));
+        return out.toString();
+    }
+
+    private static String decisionRows(Map<String, ?> status, boolean local) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Decisions", plain(status.get("decisions")));
+        fact(rows, "Allowed", plain(status.get("allowed")));
+        fact(rows, "Denied", plain(status.get("refused")));
+        fact(rows, "Unavailable (no decision; refused)", plain(status.get("unavailable")));
+        fact(rows, "Stopped by an obligation", plain(status.get("undischargeable")));
+        fact(rows, "Mean time per decision", micros(status.get("meanDecisionMicros")));
+        fact(rows, "Slowest decision", micros(status.get("maxDecisionMicros")));
+        if (!local) fact(rows, "Permit cache", plain(status.get("permitCacheEntries")) + " held, " + plain(status.get("permitCacheHits")) + " answered from it");
         return rows.toString();
     }
 
-    static String factText(Object value) {
+    private static String cachedPolicyRows(Map<String, ?> status, boolean local) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Policies held", local ? plain(status.get("policyCount")) : "— (central mode: iya-sts decides)");
+        fact(rows, "Last policy update", ago(status.get("sincePolicyUpdate")));
+        fact(rows, "Last pull (changed or not)", ago(status.get("sinceLastPull")));
+        fact(rows, "Next scheduled pull", ahead(status.get("untilNextPull")));
+        fact(rows, "Pulls", plain(status.get("pulls")) + " (" + plain(status.get("pullsChanged")) + " brought changes, " + plain(status.get("pullFailures")) + " failed)");
+        fact(rows, "Policy-change events", plain(status.get("eventsReceived")) + " acted on, " + plain(status.get("eventsIgnored")) + " for another PEP; last " + ago(status.get("sinceLastEvent")));
+        fact(rows, "Catalogue claims sent", plain(status.get("catalogueSubjectProperties")));
+        if (local) fact(rows, "Policy set version", plain(status.get("syncToken")));
+        fact(rows, "Catalogue version", plain(status.get("catalogueToken")));
+        return rows.toString();
+    }
+
+    private static String thePepRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Name", plain(status.get("name")));
+        fact(rows, "Mode", modeLabel(status.get("mode")));
+        fact(rows, "Application", plain(status.get("application")));
+        fact(rows, "iya-sts", plain(status.get("pdpUrl")));
+        fact(rows, "Registered", plain(status.get("registered")));
+        fact(rows, "Running", runningText(status));
+        fact(rows, "Policy-change events on the stream", streamLabel(status.get("eventStream")));
+        fact(rows, "Protocol version", plain(status.get("protocolVersion")));
+        fact(rows, "Key thumbprint", plain(status.get("keyThumbprint")));
+        return rows.toString();
+    }
+
+    private static String controlRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Heartbeats", plain(status.get("heartbeats")) + " (" + plain(status.get("heartbeatFailures")) + " failed)");
+        fact(rows, "Last heartbeat", ago(status.get("sinceLastHeartbeat")));
+        fact(rows, "Next heartbeat", ahead(status.get("untilNextHeartbeat")));
+        fact(rows, "Registrations", plain(status.get("registrations")));
+        fact(rows, "Decision records", plain(status.get("recordsQueued")) + " queued, " + plain(status.get("recordsShipped")) + " sent, " + plain(status.get("recordsDropped")) + " dropped");
+        return rows.toString();
+    }
+
+    private static String pane(String id, String title, String rows) {
+        return "<details class=\"card pane\" id=\"" + id + "\" open><summary><h2>" + esc(title) + "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+    }
+
+    private static void fact(StringBuilder rows, String label, String value) {
+        rows.append("<tr><th>").append(esc(label)).append("</th><td>").append(esc(value)).append("</td></tr>");
+    }
+
+    private static String runningText(Map<String, ?> status) {
+        String up = ahead(status.get("uptime"));
+        if (up.startsWith("in ")) up = up.substring(3);
+        return plain(status.get("running")) + " (up " + up + ")";
+    }
+
+    /** Mode or an event stream: a string, or an object whose name or value is that string. */
+    private static String rawName(Object value) {
+        if (value == null) return null;
+        if (value instanceof String text) return text;
+        if (value instanceof Map<?, ?> map) {
+            Object name = map.get("name");
+            if (name == null) name = map.get("value");
+            if (name instanceof String text && !text.isEmpty()) return text;
+            return null;
+        }
+        return String.valueOf(value);
+    }
+
+    private static String modeLabel(Object value) {
+        String raw = rawName(value);
+        if (raw == null || raw.isEmpty()) return "—";
+        if ("local".equalsIgnoreCase(raw)) return "local";
+        if ("central".equalsIgnoreCase(raw)) return "central";
+        return raw;
+    }
+
+    private static boolean localMode(Object value) {
+        return "local".equals(modeLabel(value));
+    }
+
+    private static String streamLabel(Object value) {
+        String raw = rawName(value);
+        if (raw == null || raw.isEmpty()) return "—";
+        String lower = raw.toLowerCase(Locale.ROOT);
+        if ("none".equals(lower) || "requested".equals(lower) || "excluded".equals(lower) || "down".equals(lower)) return lower;
+        return raw;
+    }
+
+    private static String problemText(Object value) {
+        if (!(value instanceof String text) || text.isEmpty()) return null;
+        return text;
+    }
+
+    private static String plain(Object value) {
+        if (value == null) return "—";
+        if (value instanceof Boolean flag) return flag ? "yes" : "no";
+        if (value instanceof String text) return text.isEmpty() ? "—" : text;
         if (value instanceof Number number) {
             double n = number.doubleValue();
-            if (!Double.isInfinite(n) && n == Math.rint(n)) return Long.toString(number.longValue());
+            if (!Double.isNaN(n) && !Double.isInfinite(n) && n == Math.rint(n) && n >= Long.MIN_VALUE && n <= Long.MAX_VALUE) {
+                return Long.toString(number.longValue());
+            }
+            return String.valueOf(value);
         }
-        return String.valueOf(value == null ? "" : value);
+        String named = rawName(value);
+        return named == null || named.isEmpty() ? "—" : named;
+    }
+
+    private static String micros(Object value) {
+        if (!(value instanceof Number number)) return "—";
+        long m = number.longValue();
+        if (m >= 1000) return String.format(Locale.ROOT, "%.1f ms", m / 1000.0);
+        return m + " µs";
+    }
+
+    private static String ago(Object value) {
+        return span(value, true);
+    }
+
+    private static String ahead(Object value) {
+        return span(value, false);
+    }
+
+    /** Milliseconds as a duration. Zero in the past is {@code just now}; zero ahead is {@code now}. */
+    private static String span(Object value, boolean ago) {
+        if (!(value instanceof Number number)) return "—";
+        double n = number.doubleValue();
+        if (Double.isNaN(n) || Double.isInfinite(n)) return "—";
+        long ms = number.longValue();
+        if (ms < 0) ms = 0;
+        long seconds = ms / 1000;
+        if (seconds == 0) return ago ? "just now" : "now";
+        String text;
+        if (seconds < 120) text = seconds + " s";
+        else if (seconds < 7200) text = (seconds / 60) + " min " + (seconds % 60) + " s";
+        else text = (seconds / 3600) + " h " + ((seconds % 3600) / 60) + " min";
+        return ago ? text + " ago" : "in " + text;
     }
 
     private static byte[] page(String title, String body) {
