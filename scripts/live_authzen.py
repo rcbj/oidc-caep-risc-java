@@ -52,7 +52,7 @@ TABLE = ROOT / "library" / "src" / "test" / "resources" / "authzen_cases.json"
 CONTAINER = "iya-sts-live-" + live.PROFILE["repo"] + "-authzen"
 M2_VOLUME = live.PROFILE["repo"] + "-authzen-m2"
 TARGET_VOLUME = live.PROFILE["repo"] + "-authzen-target"
-PEP_PIN = "1bcff484fec3311e4320ff3cab296fecb02c3cb4"
+PEP_PIN = "cb22031ddd7e9186eea225ad330fb4047edb85c6"
 MODES = ("central", "local")
 
 
