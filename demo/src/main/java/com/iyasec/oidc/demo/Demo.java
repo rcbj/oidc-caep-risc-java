@@ -9,6 +9,8 @@ import com.iyasec.oidc.OidcError;
 import com.iyasec.oidc.RelyingParty;
 import com.iyasec.oidc.ssf.MemorySessionIndex;
 import com.iyasec.oidc.ssf.SignalsReceiver;
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -27,18 +29,24 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 
-/** Demo. GET /healthz, GET /live-status, GET /, GET /login, GET /callback, POST /logout. */
+/** Demo. GET /healthz, GET /live-status, GET /, GET /login, GET /callback, POST /logout, POST /signals/verify, and the PEP's /attribute-protected and /orders/&lt;id&gt;. */
 public final class Demo {
     private static final Path ROOT = Path.of("").toAbsolutePath();
     private static final byte[] SECRET = secret();
     private static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
     private static final List<Map<String, String>> LIVE_EVENTS = new CopyOnWriteArrayList<>();
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** How long a sign-in started at /login may take to come back to /callback. */
+    private static final long TXN_LIFETIME_MS = 600_000;
+    /** The state of every transaction that reached /callback, until it expires. */
+    private static final Map<String, Long> USED_STATES = new ConcurrentHashMap<>();
+    private static final int MAX_PENDING_STATES = 100_000;
     private static volatile RelyingParty rp;
     private static volatile String receiverState = "";
     private static volatile SignalsReceiver receiver;
@@ -69,6 +77,13 @@ public final class Demo {
         server.setExecutor(Executors.newCachedThreadPool());
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (receiver != null) receiver.stop();
+            if (rp != null && rp.pep() != null) {
+                try {
+                    rp.pep().stop();
+                } catch (Exception err) {
+                    Caught.error(err);
+                }
+            }
             server.stop(0);
         }));
         server.start();
@@ -96,6 +111,10 @@ public final class Demo {
                 send(exchange, 200, Files.readAllBytes(ROOT.resolve("demo/public/app.js")), "text/javascript; charset=utf-8", null);
                 return;
             }
+            if ("/menu.js".equals(path)) {
+                send(exchange, 200, Files.readAllBytes(ROOT.resolve("demo/public/menu.js")), "text/javascript; charset=utf-8", null);
+                return;
+            }
             if ("/".equals(path) && "GET".equals(method)) {
                 home(exchange);
                 return;
@@ -111,6 +130,21 @@ public final class Demo {
             if ("/logout".equals(path) && "POST".equals(method)) {
                 logout(exchange);
                 return;
+            }
+            if ("/signals/verify".equals(path) && "POST".equals(method)) {
+                verifySignals(exchange);
+                return;
+            }
+            if ("/attribute-protected".equals(path)) {
+                attributeProtected(exchange);
+                return;
+            }
+            if (path.startsWith("/orders/")) {
+                String id = path.substring("/orders/".length());
+                if (!id.isEmpty() && !id.contains("/")) {
+                    order(exchange, id);
+                    return;
+                }
             }
             send(exchange, 404, page("Not found", "<h1>Not found</h1>"), "text/html; charset=utf-8", null);
         } catch (Exception err) {
@@ -136,19 +170,10 @@ public final class Demo {
         }
         if (session != null) {
             RelyingParty.Login login = session.login;
-            String who = first(login.preferredUsername, login.email, login.subject);
-            StringBuilder rows = new StringBuilder();
-            row(rows, "Subject", login.subject);
-            row(rows, "Issuer", login.issuer);
-            row(rows, "Email", login.email);
-            row(rows, "Name", login.name);
-            row(rows, "Username", login.preferredUsername);
-            row(rows, "Token type", login.tokenType);
-            row(rows, "UserInfo", userinfo(party, session));
-            String body = "<h1>Signed in as " + esc(who) + "</h1><table class=\"facts\">" + rows
-                    + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p><p><small>Shared Signals: "
-                    + esc(receiverState) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
-            send(exchange, 200, page("Signed in", body), "text/html; charset=utf-8", null);
+            Map<String, String> asked = query(exchange.getRequestURI().getRawQuery());
+            // UserInfo is fetched for the identity tab the same way it was on the single page.
+            String body = signedInHtml(login, userinfo(party, session), asked.get("tab"), asked.get("verify"));
+            send(exchange, 200, pageFor("Signed in", body, login), "text/html; charset=utf-8", null);
             return;
         }
         String issuer = party == null ? "" : " of " + esc(party.metadata().get("issuer"));
@@ -164,8 +189,7 @@ public final class Demo {
         Session session = session(exchange);
         String subject = null;
         if (session != null) {
-            RelyingParty.Login login = session.login;
-            String who = first(login.preferredUsername, login.email, login.subject);
+            String who = displayName(session.login);
             if (!who.isEmpty()) subject = who;
         }
         Map<String, Object> body = new LinkedHashMap<>();
@@ -177,7 +201,68 @@ public final class Demo {
         }
         body.put("receiver", receiverState);
         body.put("events", List.copyOf(LIVE_EVENTS));
+        if (rp != null && rp.pep() != null) {
+            try {
+                body.put("pep", Jsons.MAPPER.convertValue(rp.pep().status(), Object.class));
+            } catch (IllegalArgumentException err) {
+                Caught.warn(err);
+            }
+        }
         send(exchange, 200, Jsons.write(body).getBytes(StandardCharsets.UTF_8), "application/json", null);
+    }
+
+    /** GET is {@code read}; any other method is {@code write}. 401 when signed out. */
+    private static void order(HttpExchange exchange, String id) throws IOException {
+        String action = "GET".equals(exchange.getRequestMethod()) ? "read" : "write";
+        decidePage(exchange, Access.of(action, "order", id), true, id, action);
+    }
+
+    /** {@code read} on {@code attribute-protected} {@code attr1}. 401 when signed out. */
+    private static void attributeProtected(HttpExchange exchange) throws IOException {
+        decidePage(exchange, Access.of("read", "attribute-protected", "attr1"), false, null, "read");
+    }
+
+    private static void decidePage(HttpExchange exchange, Access access, boolean order, String id, String action) throws IOException {
+        Session session = session(exchange);
+        if (session == null) {
+            send(exchange, 401, page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"), "text/html; charset=utf-8", null);
+            return;
+        }
+        RelyingParty party;
+        try {
+            party = rp();
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            party = null;
+        }
+        if (party == null || party.pep() == null) {
+            send(exchange, 403, pageFor("Not allowed", "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for.</p>", session.login), "text/html; charset=utf-8", null);
+            return;
+        }
+        Map<String, Object> claims = userinfoClaims(party, session);
+        Decision decision = party.decide(session.login, access, claims);
+        int status = decision.httpStatus();
+        RelyingParty.Login login = session.login;
+        if (decision.isPermit()) {
+            if (order) {
+                send(exchange, status, pageFor("Order " + id, "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>", login), "text/html; charset=utf-8", null);
+            } else {
+                send(exchange, status, pageFor("Allowed", "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>", login), "text/html; charset=utf-8", null);
+            }
+            return;
+        }
+        // A deny and any other PEP failure are both 403. The heading stays
+        // "Not allowed"; the sentence says which decision it was.
+        String why = decision.why() == null ? "" : decision.why();
+        String detail;
+        if (decision.kind() == Decision.Kind.DENY) {
+            detail = order
+                    ? "<h1>Not allowed</h1><p>The PEP denied <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(why) + "</p>"
+                    : "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(why) + "</p>";
+        } else {
+            detail = "<h1>Not allowed</h1><p class=\"problem\">The PEP could not decide: " + esc(why) + "</p>";
+        }
+        send(exchange, status, pageFor("Not allowed", detail, login), "text/html; charset=utf-8", null);
     }
 
     private static void rememberEvent(Map<String, Object> event) {
@@ -190,9 +275,17 @@ public final class Demo {
     }
 
     private static void login(HttpExchange exchange) throws IOException {
-        RelyingParty.Transaction request = rp().authorize();
+        // Only the two prompts the menu asks for; anything else is the ordinary sign-in.
+        String prompt = query(exchange.getRequestURI().getRawQuery()).get("prompt");
+        RelyingParty.AuthorizeOptions options = null;
+        if ("login".equals(prompt) || "select_account".equals(prompt)) {
+            options = new RelyingParty.AuthorizeOptions();
+            options.prompt = prompt;
+        }
+        RelyingParty.Transaction request = rp().authorize(options);
         Map<String, Object> txn = new LinkedHashMap<>();
         txn.put("state", request.state);
+        txn.put("exp", System.currentTimeMillis() + TXN_LIFETIME_MS);
         txn.put("nonce", request.nonce);
         txn.put("codeVerifier", request.codeVerifier);
         txn.put("redirectUri", request.redirectUri);
@@ -207,6 +300,13 @@ public final class Demo {
         String clear = cookie("oidc_txn", "", "/callback", 0);
         try {
             if (txn == null) throw new OidcError("validation", "this callback is not a sign-in this browser started");
+            if (!(txn.get("exp") instanceof Number exp) || exp.longValue() < System.currentTimeMillis()) {
+                throw new OidcError("validation", "this sign-in took too long; start again");
+            }
+            // One sign-in, one session: a second callback for the same
+            // transaction (the provider's page opened twice, a reload) is
+            // refused before its code is exchanged, so it makes no session.
+            consumeState(String.valueOf(txn.get("state")), exp.longValue());
             RelyingParty.Transaction transaction = new RelyingParty.Transaction();
             transaction.state = String.valueOf(txn.get("state"));
             transaction.nonce = String.valueOf(txn.get("nonce"));
@@ -218,6 +318,9 @@ public final class Demo {
             // identifier as the local session (its session cache).
             RelyingParty.Login login = party.complete(query, transaction, sid);
             SESSIONS.put(sid, new Session(sid, login, System.currentTimeMillis() + 8L * 3600 * 1000));
+            // The browser keeps one session: the one this sign-in replaces ends.
+            String replaced = cookies(exchange).get("oidc_session");
+            if (replaced != null && !replaced.equals(sid)) endSession(replaced);
             if (receiver != null) receiver.track(MemorySessionIndex.trackedFromLogin(sid, login, null));
             redirect(exchange, 303, "/", List.of(clear, cookie("oidc_session", sid, "/", 8 * 3600)));
         } catch (Exception err) {
@@ -228,18 +331,74 @@ public final class Demo {
         }
     }
 
+    /** POST /signals/verify. Asks the receiver for a verification event, then returns to the events tab. */
+    private static void verifySignals(HttpExchange exchange) throws IOException {
+        if (session(exchange) == null) {
+            redirect(exchange, 303, "/", null);
+            return;
+        }
+        String outcome = "failed";
+        SignalsReceiver current = receiver;
+        if (current != null) {
+            try {
+                current.verify(random());
+                outcome = "sent";
+            } catch (RuntimeException err) {
+                Caught.error(err);
+                System.err.println("ssf: verification request refused: " + err.getMessage());
+            }
+        }
+        redirect(exchange, 303, "/?tab=events&verify=" + outcome, null);
+    }
+
     private static void logout(HttpExchange exchange) throws IOException {
         Session session = session(exchange);
-        if (session != null) {
-            SESSIONS.remove(session.id);
-            if (rp != null) rp.removeSession(session.id);
-            if (receiver != null) receiver.untrack(session.id);
-        }
+        if (session != null) endSession(session.id);
         redirect(exchange, 303, "/", List.of(cookie("oidc_session", "", "/", 0)));
     }
 
+    /** Ends a local session: its entry, its cached tokens, and the receiver's tracking of it. */
+    private static void endSession(String sid) {
+        if (SESSIONS.remove(sid) == null) return;
+        RelyingParty party = rp;
+        if (party != null) party.removeSession(sid);
+        SignalsReceiver signals = receiver;
+        if (signals != null) signals.untrack(sid);
+    }
+
+    /**
+     * Records a transaction's state as used, once. Entries are kept until the
+     * transaction expires; past {@link #MAX_PENDING_STATES} live entries a new
+     * sign-in is refused rather than letting the record grow without bound.
+     */
+    private static void consumeState(String state, long expiresAt) {
+        long now = System.currentTimeMillis();
+        if (USED_STATES.size() >= MAX_PENDING_STATES) USED_STATES.values().removeIf(until -> until < now);
+        if (USED_STATES.size() >= MAX_PENDING_STATES) throw new OidcError("validation", "too many sign-ins are in progress; try again");
+        if (USED_STATES.putIfAbsent(state, expiresAt) != null) {
+            throw new OidcError("validation", "this sign-in was already completed");
+        }
+    }
+
+    /** Held while the relying party (and its receiver) is built, so it is built once. */
+    private static final Object RP_LOCK = new Object();
+
+    /**
+     * The relying party, built on first use. The configuration file may be
+     * written by the install script after the demo starts, so a failure is
+     * retried on the next request; RP_LOCK makes concurrent first requests
+     * build one relying party and start one receiver, not one each.
+     */
     private static RelyingParty rp() {
-        if (rp != null) return rp;
+        RelyingParty ready = rp;
+        if (ready != null) return ready;
+        synchronized (RP_LOCK) {
+            if (rp != null) return rp;
+            return buildRp();
+        }
+    }
+
+    private static RelyingParty buildRp() {
         try {
             Map<String, Object> raw = loadRaw();
             applyRedirects(raw, port());
@@ -276,6 +435,7 @@ public final class Demo {
                     party.removeSession(id);
                 }))
                 .tls(party.tls())
+                .relyingParty(party)
                 // Every call to the transmitter presents a client credentials
                 // token, with a DPoP proof when the token is DPoP-bound.
                 .transport(party.transmitterTransport("ssf.manage"))
@@ -302,15 +462,24 @@ public final class Demo {
      */
     private static String userinfo(RelyingParty party, Session session) {
         if (party == null) return "not called";
+        userinfoClaims(party, session);
+        return session.userinfo;
+    }
+
+    /** Userinfo claims already fetched, or a best-effort fetch. A failure leaves the ID token claims alone. */
+    private static Map<String, Object> userinfoClaims(RelyingParty party, Session session) {
+        if (session.userinfoClaims != null) return session.userinfoClaims;
         try {
             RelyingParty.Credentials token = party.sessionAccessToken(session.id);
             Map<String, Object> claims = party.userinfo(token.accessToken, token.tokenType, session.login.subject);
+            session.userinfoClaims = claims;
             session.userinfo = "ok (" + token.tokenType + ", " + claims.size() + " claims)";
+            return claims;
         } catch (Exception err) {
             Caught.warn(err);
             session.userinfo = "failed: " + (err instanceof OidcError oidc ? oidc.code + ": " + oidc.getMessage() : String.valueOf(err));
+            return Map.of();
         }
-        return session.userinfo;
     }
 
     @SuppressWarnings("unchecked")
@@ -484,18 +653,333 @@ public final class Demo {
         exchange.close();
     }
 
+    /**
+     * The signed-in home: the identity facts, then the three section tabs.
+     * {@code tab} is {@code identity}, {@code events}, or {@code pep}.
+     */
+    static String signedInHtml(RelyingParty.Login login, String userinfoText, String tab, String verify) {
+        String active = "events".equals(tab) || "pep".equals(tab) ? tab : "identity";
+        StringBuilder rows = new StringBuilder();
+        row(rows, "Subject", login.subject);
+        row(rows, "Issuer", login.issuer);
+        row(rows, "Email", login.email);
+        row(rows, "Name", login.name);
+        row(rows, "Username", usernameOf(login));
+        row(rows, "Token type", login.tokenType);
+        row(rows, "UserInfo", userinfoText);
+        String identity = "<table class=\"facts\">" + rows
+                + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them.</small></p>";
+        List<Map<String, String>> events = List.copyOf(LIVE_EVENTS);
+        String panel = "events".equals(active) ? eventsPanel(events, receiverState, verify)
+                : "pep".equals(active) ? policyPanel(pepStatusMap()) : identity;
+        return "<h1>Signed in as " + esc(displayName(login)) + "</h1>"
+                + "<p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p>"
+                + tabs("", active, events.size())
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + active + "\">" + panel + "</div>"
+                + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+    }
+
+    static String tabs(String base, String active, int count) {
+        String root = base == null ? "" : base;
+        String shown = count <= 0 ? "" : String.valueOf(count);
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+                + tab(root, "identity", "Identity", active)
+                + tab(root, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab(root, "pep", "Policy enforcement", active)
+                + "</nav>";
+    }
+
+    private static String tab(String base, String name, String label, String active) {
+        boolean on = name.equals(active);
+        String current = on ? " aria-current=\"page\"" : "";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"" + base + "/?tab=" + name + "\" aria-selected=\"" + on + "\"" + current + ">" + label + "</a>";
+    }
+
+    static String eventsPanel(List<Map<String, String>> events, String state, String verify) {
+        StringBuilder items = new StringBuilder();
+        if (events != null) {
+            for (int i = events.size() - 1; i >= 0; i--) {
+                Map<String, String> event = events.get(i);
+                String type = event.get("type") == null ? "" : event.get("type");
+                String jti = event.get("jti") == null ? "" : event.get("jti");
+                items.append("<li class=\"log-item\"><p>").append(esc(type)).append("</p><p><small>jti ").append(esc(jti)).append("</small></p></li>");
+            }
+        }
+        String empty = items.length() == 0 ? "<p class=\"empty\">No CAEP or RISC event yet.</p>" : "";
+        return verifyNotice(verify)
+                + "<p><small>Shared Signals: " + esc(state) + "</small></p>"
+                + "<form method=\"post\" action=\"/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>"
+                + "<ol class=\"log\" id=\"log\">" + items + "</ol>" + empty;
+    }
+
+    /** The note after a verification request. Not the phrase the button would be mistaken for. */
+    static String verifyNotice(String verify) {
+        if ("sent".equals(verify)) {
+            return "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+        }
+        if ("failed".equals(verify)) return "<p class=\"problem\">The transmitter refused the verification request.</p>";
+        return "";
+    }
+
+    /** The embedded PEP's status, the same object {@code /live-status} writes, or null when none is configured. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> pepStatusMap() {
+        RelyingParty party = rp;
+        if (party == null || party.pep() == null) return null;
+        try {
+            Object raw = Jsons.MAPPER.convertValue(party.pep().status(), Map.class);
+            if (!(raw instanceof Map<?, ?> map)) return Map.of("error", "status could not be read");
+            Map<String, Object> out = new LinkedHashMap<>();
+            map.forEach((key, value) -> out.put(String.valueOf(key), value));
+            return out;
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return Map.of("error", "status could not be read");
+        }
+    }
+
+    static String policyPanel(Map<String, ?> status) {
+        if (status == null) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2>" + pepRows(status);
+    }
+
+    /** Four panes from the full PEP status. Denied is {@code refused}, not refused plus unavailable. */
+    static String pepRows(Map<String, ?> status) {
+        if (status == null) return "";
+        StringBuilder out = new StringBuilder();
+        String problem = problemText(status.get("lastError"));
+        if (problem == null) problem = problemText(status.get("error"));
+        if (problem != null) {
+            out.append("<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">")
+                    .append(esc(problem)).append("</p></details>");
+        }
+        boolean local = localMode(status.get("mode"));
+        out.append(pane("pep-decisions", "Decisions", decisionRows(status, local)));
+        out.append(pane("pep-cached-policy", "Cached policy", cachedPolicyRows(status, local)));
+        out.append(pane("pep-the-pep", "The PEP", thePepRows(status)));
+        out.append(pane("pep-control-plane", "Control plane", controlRows(status)));
+        return out.toString();
+    }
+
+    private static String decisionRows(Map<String, ?> status, boolean local) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Decisions", plain(status.get("decisions")));
+        fact(rows, "Allowed", plain(status.get("allowed")));
+        fact(rows, "Denied", plain(status.get("refused")));
+        fact(rows, "Unavailable (no decision; refused)", plain(status.get("unavailable")));
+        fact(rows, "Stopped by an obligation", plain(status.get("undischargeable")));
+        fact(rows, "Mean time per decision", micros(status.get("meanDecisionMicros")));
+        fact(rows, "Slowest decision", micros(status.get("maxDecisionMicros")));
+        if (!local) fact(rows, "Permit cache", plain(status.get("permitCacheEntries")) + " held, " + plain(status.get("permitCacheHits")) + " answered from it");
+        return rows.toString();
+    }
+
+    private static String cachedPolicyRows(Map<String, ?> status, boolean local) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Policies held", local ? plain(status.get("policyCount")) : "— (central mode: iya-sts decides)");
+        fact(rows, "Last policy update", ago(status.get("sincePolicyUpdate")));
+        fact(rows, "Last pull (changed or not)", ago(status.get("sinceLastPull")));
+        fact(rows, "Next scheduled pull", ahead(status.get("untilNextPull")));
+        fact(rows, "Pulls", plain(status.get("pulls")) + " (" + plain(status.get("pullsChanged")) + " brought changes, " + plain(status.get("pullFailures")) + " failed)");
+        fact(rows, "Policy-change events", plain(status.get("eventsReceived")) + " acted on, " + plain(status.get("eventsIgnored")) + " for another PEP; last " + ago(status.get("sinceLastEvent")));
+        fact(rows, "Catalogue claims sent", plain(status.get("catalogueSubjectProperties")));
+        if (local) fact(rows, "Policy set version", plain(status.get("syncToken")));
+        fact(rows, "Catalogue version", plain(status.get("catalogueToken")));
+        return rows.toString();
+    }
+
+    private static String thePepRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Name", plain(status.get("name")));
+        fact(rows, "Mode", modeLabel(status.get("mode")));
+        fact(rows, "Application", plain(status.get("application")));
+        fact(rows, "iya-sts", plain(status.get("pdpUrl")));
+        fact(rows, "Registered", plain(status.get("registered")));
+        fact(rows, "Running", runningText(status));
+        fact(rows, "Policy-change events on the stream", streamLabel(status.get("eventStream")));
+        fact(rows, "Protocol version", plain(status.get("protocolVersion")));
+        fact(rows, "Key thumbprint", plain(status.get("keyThumbprint")));
+        return rows.toString();
+    }
+
+    private static String controlRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        fact(rows, "Heartbeats", plain(status.get("heartbeats")) + " (" + plain(status.get("heartbeatFailures")) + " failed)");
+        fact(rows, "Last heartbeat", ago(status.get("sinceLastHeartbeat")));
+        fact(rows, "Next heartbeat", ahead(status.get("untilNextHeartbeat")));
+        fact(rows, "Registrations", plain(status.get("registrations")));
+        fact(rows, "Decision records", plain(status.get("recordsQueued")) + " queued, " + plain(status.get("recordsShipped")) + " sent, " + plain(status.get("recordsDropped")) + " dropped");
+        return rows.toString();
+    }
+
+    private static String pane(String id, String title, String rows) {
+        return "<details class=\"card pane\" id=\"" + id + "\" open><summary><h2>" + esc(title) + "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+    }
+
+    private static void fact(StringBuilder rows, String label, String value) {
+        rows.append("<tr><th>").append(esc(label)).append("</th><td>").append(esc(value)).append("</td></tr>");
+    }
+
+    private static String runningText(Map<String, ?> status) {
+        String up = ahead(status.get("uptime"));
+        if (up.startsWith("in ")) up = up.substring(3);
+        return plain(status.get("running")) + " (up " + up + ")";
+    }
+
+    /** Mode or an event stream: a string, or an object whose name or value is that string. */
+    private static String rawName(Object value) {
+        if (value == null) return null;
+        if (value instanceof String text) return text;
+        if (value instanceof Map<?, ?> map) {
+            Object name = map.get("name");
+            if (name == null) name = map.get("value");
+            if (name instanceof String text && !text.isEmpty()) return text;
+            return null;
+        }
+        return String.valueOf(value);
+    }
+
+    private static String modeLabel(Object value) {
+        String raw = rawName(value);
+        if (raw == null || raw.isEmpty()) return "—";
+        if ("local".equalsIgnoreCase(raw)) return "local";
+        if ("central".equalsIgnoreCase(raw)) return "central";
+        return raw;
+    }
+
+    private static boolean localMode(Object value) {
+        return "local".equals(modeLabel(value));
+    }
+
+    private static String streamLabel(Object value) {
+        String raw = rawName(value);
+        if (raw == null || raw.isEmpty()) return "—";
+        String lower = raw.toLowerCase(Locale.ROOT);
+        if ("none".equals(lower) || "requested".equals(lower) || "excluded".equals(lower) || "down".equals(lower)) return lower;
+        return raw;
+    }
+
+    private static String problemText(Object value) {
+        if (!(value instanceof String text) || text.isEmpty()) return null;
+        return text;
+    }
+
+    private static String plain(Object value) {
+        if (value == null) return "—";
+        if (value instanceof Boolean flag) return flag ? "yes" : "no";
+        if (value instanceof String text) return text.isEmpty() ? "—" : text;
+        if (value instanceof Number number) {
+            double n = number.doubleValue();
+            if (!Double.isNaN(n) && !Double.isInfinite(n) && n == Math.rint(n) && n >= Long.MIN_VALUE && n <= Long.MAX_VALUE) {
+                return Long.toString(number.longValue());
+            }
+            return String.valueOf(value);
+        }
+        String named = rawName(value);
+        return named == null || named.isEmpty() ? "—" : named;
+    }
+
+    private static String micros(Object value) {
+        if (!(value instanceof Number number)) return "—";
+        long m = number.longValue();
+        if (m >= 1000) return String.format(Locale.ROOT, "%.1f ms", m / 1000.0);
+        return m + " µs";
+    }
+
+    private static String ago(Object value) {
+        return span(value, true);
+    }
+
+    private static String ahead(Object value) {
+        return span(value, false);
+    }
+
+    /** Milliseconds as a duration. Zero in the past is {@code just now}; zero ahead is {@code now}. */
+    private static String span(Object value, boolean ago) {
+        if (!(value instanceof Number number)) return "—";
+        double n = number.doubleValue();
+        if (Double.isNaN(n) || Double.isInfinite(n)) return "—";
+        long ms = number.longValue();
+        if (ms < 0) ms = 0;
+        long seconds = ms / 1000;
+        if (seconds == 0) return ago ? "just now" : "now";
+        String text;
+        if (seconds < 120) text = seconds + " s";
+        else if (seconds < 7200) text = (seconds / 60) + " min " + (seconds % 60) + " s";
+        else text = (seconds / 3600) + " h " + ((seconds % 3600) / 60) + " min";
+        return ago ? text + " ago" : "in " + text;
+    }
+
     private static byte[] page(String title, String body) {
+        return pageFor(title, body, null);
+    }
+
+    /** A page, with the top bar's links and user menu when someone is signed in. */
+    private static byte[] pageFor(String title, String body, RelyingParty.Login who) {
+        String nav = who == null ? "" : siteNav();
+        String menu = who == null ? "" : userMenu(who);
+        String script = who == null ? "" : "<script src=\"/menu.js\" defer></script>";
         String html = """
                 <!doctype html>
                 <html lang="en">
                 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>%s</title><link rel="stylesheet" href="/styles.css"></head>
-                <body><header><a href="/">oidc-caep-risc demo</a></header><main>
+                <body><header class="topbar"><a href="/">oidc-caep-risc demo</a>%s%s</header><main>
                 %s
-                </main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>
+                </main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer>%s</body>
                 </html>
-                """.formatted(esc(title), body);
+                """.formatted(esc(title), nav, menu, body, script);
         return html.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The top bar's links, for a signed-in person. */
+    private static String siteNav() {
+        return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a>"
+                + "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
+    }
+
+    /**
+     * The sign-in's username: the {@code username} claim, else
+     * {@code preferred_username}. Empty when neither is there. Not {@code sub}.
+     */
+    static String usernameOf(RelyingParty.Login login) {
+        if (login == null) return "";
+        Object username = login.claims == null ? null : login.claims.get("username");
+        if (username instanceof String text && !text.isEmpty()) return text;
+        return login.preferredUsername == null ? "" : login.preferredUsername;
+    }
+
+    /** The heading, the menu and {@code /live-status}: the username, else the email, else the subject. */
+    static String displayName(RelyingParty.Login login) {
+        if (login == null) return "";
+        return first(usernameOf(login), login.email, login.subject);
+    }
+
+    /** The top bar's account menu: this sign-in, another account, and sign-out. */
+    private static String userMenu(RelyingParty.Login login) {
+        String name = displayName(login);
+        String initial = "?";
+        for (int i = 0; i < name.length(); ) {
+            int point = name.codePointAt(i);
+            if (Character.isLetterOrDigit(point)) {
+                initial = new String(Character.toChars(point)).toUpperCase(java.util.Locale.ROOT);
+                break;
+            }
+            i += Character.charCount(point);
+        }
+        String detail = "";
+        if (login.name != null && !login.name.isEmpty() && !login.name.equals(name)) detail = login.name;
+        else if (login.email != null && !login.email.isEmpty() && !login.email.equals(name)) detail = login.email;
+        String detailHtml = detail.isEmpty() ? "" : "<span class=\"muted small\">" + esc(detail) + "</span>";
+        return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial)
+                + "</span><span class=\"menu-name\" title=\"" + esc(name) + "\">" + esc(name) + "</span><span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<div class=\"menu-row static\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial) + "</span><span class=\"menu-who\"><span>" + esc(name) + "</span>" + detailHtml + "</span></div>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?prompt=login\"><span class=\"avatar plus\" aria-hidden=\"true\">+</span>Sign in with another account</a>"
+                + "<p class=\"muted small menu-note\">The identity provider asks who you are, even if it already knows. This demo keeps one sign-in per browser: the new account replaces this one.</p>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out " + esc(name) + "</button></form></div></details>";
     }
 
     private static void row(StringBuilder rows, String name, String value) {
@@ -530,6 +1014,7 @@ public final class Demo {
         final RelyingParty.Login login;
         final long expires;
         volatile String userinfo = "not called yet";
+        volatile Map<String, Object> userinfoClaims;
 
         Session(String id, RelyingParty.Login login, long expires) {
             this.id = id;

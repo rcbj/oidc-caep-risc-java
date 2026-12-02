@@ -47,7 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** The confidential client against a stub OpenID Provider. */
 class RelyingPartyTest {
-    static final String CLIENT = "oidc-caep-risc-demo";
+    static final String CLIENT = "oidc-caep-risc-java-demo";
     static final String SECRET = "test-secret";
     static final String SCOPES = "openid profile email offline_access ssf.read ssf.manage";
     static KeyPair providerKeys;
@@ -747,6 +747,8 @@ class RelyingPartyTest {
                 return;
             }
             if ("/jwks".equals(path)) {
+                stub.jwksHits.incrementAndGet();
+                if (stub.jwksDelayMs > 0) Thread.sleep(stub.jwksDelayMs);
                 json(exchange, 200, Map.of("keys", List.of(providerJwk)));
                 return;
             }
@@ -788,7 +790,7 @@ class RelyingPartyTest {
                     json(exchange, 401, Map.of("error", "invalid_client"));
                     return;
                 }
-                String requestUri = "urn:par:" + Long.toHexString(System.nanoTime());
+                String requestUri = "urn:par:" + stub.serial.incrementAndGet();
                 stub.pushed.put(requestUri, form(text));
                 json(exchange, 201, Map.of("request_uri", requestUri, "expires_in", 60));
                 return;
@@ -810,14 +812,16 @@ class RelyingPartyTest {
                     return;
                 }
                 Map<String, String> row = new LinkedHashMap<>();
-                row.put("sub", "user-1");
-                row.put("email", "user-1@example.com");
-                row.put("sid", "sid-1");
+                // login_hint names the person, so several users can sign in at once.
+                String who = params.getOrDefault("login_hint", "");
+                row.put("sub", who.isEmpty() ? "user-1" : who);
+                row.put("email", (who.isEmpty() ? "user-1" : who) + "@example.com");
+                row.put("sid", who.isEmpty() ? "sid-1" : "sid-" + who);
                 row.put("nonce", params.getOrDefault("nonce", ""));
                 row.put("redirect", redirect);
                 row.put("challenge", challenge);
                 if (stub.acr != null) row.put("acr", stub.acr);
-                String code = Long.toHexString(System.nanoTime());
+                String code = "code-" + stub.serial.incrementAndGet();
                 stub.codes.put(code, row);
                 URI back = URI.create(redirect);
                 String location = back.getScheme() + "://" + back.getRawAuthority() + (back.getRawPath() == null || back.getRawPath().isEmpty() ? "/" : back.getRawPath())
@@ -838,10 +842,17 @@ class RelyingPartyTest {
                 String grant = params.getOrDefault("grant_type", "");
                 String tokenType = stub.forceTokenType != null ? stub.forceTokenType : proofSent ? "DPoP" : "Bearer";
                 if ("client_credentials".equals(grant)) {
+                    stub.clientCredentialHits.incrementAndGet();
+                    if (stub.tokenDelayMs > 0) Thread.sleep(stub.tokenDelayMs);
                     json(exchange, 200, Map.of("access_token", "cc-token", "token_type", tokenType, "expires_in", 120, "scope", params.getOrDefault("scope", "")));
                     return;
                 }
                 if ("refresh_token".equals(grant)) {
+                    java.util.concurrent.CountDownLatch arrived = stub.refreshArrived;
+                    if (arrived != null) {
+                        arrived.countDown();
+                        stub.refreshRelease.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    }
                     Map<String, String> row = stub.refresh.get(params.getOrDefault("refresh_token", ""));
                     if (row == null) {
                         json(exchange, 400, Map.of("error", "invalid_grant"));
@@ -906,8 +917,8 @@ class RelyingPartyTest {
     }
 
     static Map<String, Object> tokenFor(Map<String, String> row, String tokenType) throws Exception {
-        String access = Long.toHexString(System.nanoTime());
-        String refresh = Long.toHexString(System.nanoTime() + 1);
+        String access = "at-" + stub.serial.incrementAndGet();
+        String refresh = "rt-" + stub.serial.incrementAndGet();
         long now = System.currentTimeMillis() / 1000;
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("iss", stub.url);
@@ -1143,6 +1154,15 @@ class RelyingPartyTest {
         volatile int expiresIn = 300;
         volatile Map<String, String> lastAuthorize = Map.of();
         final java.util.concurrent.atomic.AtomicInteger nonceChallenges = new java.util.concurrent.atomic.AtomicInteger();
+        /** Codes and tokens are numbered, so concurrent requests never get the same one. */
+        final java.util.concurrent.atomic.AtomicLong serial = new java.util.concurrent.atomic.AtomicLong();
+        final java.util.concurrent.atomic.AtomicInteger jwksHits = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger clientCredentialHits = new java.util.concurrent.atomic.AtomicInteger();
+        volatile long jwksDelayMs;
+        volatile long tokenDelayMs;
+        /** When set, a refresh_token request counts it down and waits for refreshRelease. */
+        volatile java.util.concurrent.CountDownLatch refreshArrived;
+        volatile java.util.concurrent.CountDownLatch refreshRelease;
         final List<Map<String, Object>> proofs = new CopyOnWriteArrayList<>();
 
         void reset() {
@@ -1166,6 +1186,12 @@ class RelyingPartyTest {
             lastAuthorize = Map.of();
             nonceChallenges.set(0);
             proofs.clear();
+            jwksHits.set(0);
+            clientCredentialHits.set(0);
+            jwksDelayMs = 0;
+            tokenDelayMs = 0;
+            refreshArrived = null;
+            refreshRelease = null;
         }
         final Map<String, Map<String, String>> codes = new ConcurrentHashMap<>();
         final Map<String, Map<String, String>> refresh = new ConcurrentHashMap<>();

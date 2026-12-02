@@ -11,9 +11,11 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import com.iyasec.oidc.ssf.SignalsReceiver;
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
+import com.iyasec.pep.Pep;
 
 /** A confidential OpenID Connect relying party. Tokens stay in this process. */
 public final class RelyingParty {
@@ -25,18 +27,36 @@ public final class RelyingParty {
     private final Map<String, Object> metadata;
     private final PrivateKey key;
     private final List<String> algorithms;
-    private List<Map<String, Object>> jwks;
+    /**
+     * The provider's keys: an immutable list, published whole. A refresh is
+     * single-flight under {@link #jwksLock}, so a key rotation seen by many
+     * request threads at once costs one fetch.
+     */
+    private volatile List<Map<String, Object>> jwks;
+    private final Object jwksLock = new Object();
     private final Map<String, Long> usedCodes = new LinkedHashMap<>();
     private volatile CachedCredentials clientCredentials;
+    /** Held while a client credentials token is requested, so concurrent callers share one request. */
+    private final Object clientCredentialsLock = new Object();
     private final Dpop dpop;
+    private final Pep pep;
     private volatile SessionStore sessions = new MemorySessionStore();
-    private final Map<String, Object> sessionLocks = new ConcurrentHashMap<>();
+    /**
+     * Locks for the session cache, chosen by the session identifier. A
+     * refresh, a sign-in that stores tokens and {@link #removeSession} all
+     * take the session's lock, so a refresh that is running when the session
+     * ends cannot put its tokens back. A fixed set of locks has no lifetime
+     * to manage: a per-session lock object that is dropped on sign-out lets
+     * the next caller lock a different object.
+     */
+    private final Object[] sessionLocks = newLocks(64);
 
-    private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, PrivateKey key, Dpop dpop) {
+    private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, PrivateKey key, Dpop dpop, Pep pep) {
         this.config = config;
         this.metadata = metadata;
         this.key = key;
         this.dpop = dpop;
+        this.pep = pep;
         this.algorithms = Discovery.idTokenAlgorithms(list(metadata.get("id_token_signing_alg_values_supported")),
                 config.get("idTokenSignedResponseAlg") == null ? null : String.valueOf(config.get("idTokenSignedResponseAlg")),
                 strings(config.get("idTokenSigningAlgs")));
@@ -113,7 +133,106 @@ public final class RelyingParty {
         PrivateKey key = text(config.get("privateKeyPem"))
                 ? JwsCrypto.loadPrivateKey(String.valueOf(config.get("privateKeyPem")), config.get("privateKeyAlg") == null ? "RS256" : String.valueOf(config.get("privateKeyAlg")))
                 : null;
-        return new RelyingParty(config, metadata, key, dpopFor(config, metadata));
+        Dpop dpop = dpopFor(config, metadata);
+        // com.iyasec:iya-pep is optional. Without a pep section nothing here
+        // touches it, so a build without the package works; a section
+        // without the package is refused before anything else is tried.
+        Pep pep = null;
+        if (config.get("pep") != null) {
+            PepSupport.require();
+            pep = PepWiring.buildAndStart(config, metadata, dpop);
+        }
+        return new RelyingParty(config, metadata, key, dpop, pep);
+    }
+
+    /**
+     * The embedded PEP, or null when the configuration has no {@code pep} section.
+     *
+     * @return the PEP
+     */
+    public Pep pep() {
+        return pep;
+    }
+
+    /**
+     * Decides one access for a sign-in. With no {@code pep} section the
+     * answer is {@code Unavailable} ({@code httpStatus()} 403): nothing here
+     * permits by default, and nothing here throws.
+     *
+     * @param login the sign-in
+     * @param access the action and the resource
+     * @return the PEP's decision
+     */
+    public Decision decide(Login login, Access access) {
+        return decide(login, access, Map.of());
+    }
+
+    /**
+     * {@link #decide(Login, Access)} with userinfo claims laid over the ID
+     * token's.
+     *
+     * @param login the sign-in
+     * @param access the action and the resource
+     * @param userinfo claims the application fetched, or an empty map
+     * @return the PEP's decision
+     */
+    public Decision decide(Login login, Access access, Map<String, ?> userinfo) {
+        if (pep == null) return Decision.unavailable("no pep section is configured");
+        return pep.decide(PepWiring.subjectWithUserinfo(login, userinfo == null ? Map.of() : userinfo), access);
+    }
+
+    /**
+     * {@link #decide(Login, Access)} for the sign-in kept under
+     * {@code sessionId}. A session that has ended (signed out, expired, a
+     * failed refresh, or ended by a CAEP {@code session-revoked}) has no
+     * subject, and is denied ({@code no signed-in session}) without asking
+     * iya-sts. The subject is rebuilt from the session's ID token, which was
+     * validated when the session was stored.
+     *
+     * @param sessionId the session identifier given to, or returned by,
+     *        {@link #complete(Map, Transaction, String)}
+     * @param access the action and the resource
+     * @return the PEP's decision
+     */
+    public Decision decideSession(String sessionId, Access access) {
+        return decideSession(sessionId, access, Map.of());
+    }
+
+    /**
+     * {@link #decideSession(String, Access)} with userinfo claims laid over
+     * the ID token's.
+     *
+     * @param sessionId the session identifier
+     * @param access the action and the resource
+     * @param userinfo claims the application fetched, or an empty map
+     * @return the PEP's decision
+     */
+    public Decision decideSession(String sessionId, Access access, Map<String, ?> userinfo) {
+        Login login = sessionLogin(sessionId);
+        if (login == null) return Decision.deny("no signed-in session");
+        return decide(login, access, userinfo);
+    }
+
+    /** The sign-in kept under a session, from its tokens, or null when there is none. */
+    private Login sessionLogin(String sessionId) {
+        if (!text(sessionId)) return null;
+        SessionTokens cached = sessions.get(sessionId);
+        if (cached == null) return null;
+        Map<String, Object> claims;
+        try {
+            claims = new LinkedHashMap<>(IdToken.payload(cached.idToken()));
+        } catch (OidcError err) {
+            Caught.error(err);
+            claims = new LinkedHashMap<>();
+        }
+        if (text(cached.subject())) claims.put("sub", cached.subject());
+        Login login = new Login();
+        login.subject = cached.subject();
+        login.claims = claims;
+        login.idToken = cached.idToken();
+        login.preferredUsername = claim(claims, "preferred_username");
+        login.sessionId = sessionId;
+        return login;
     }
 
     private static Dpop dpopFor(Map<String, Object> config, Map<String, Object> metadata) {
@@ -307,8 +426,20 @@ public final class RelyingParty {
         }
         Login login = loginFrom(tokens, claims);
         login.sessionId = text(sessionId) ? sessionId : Codec.randomToken();
-        sessions.put(login.sessionId, sessionTokens(login));
+        synchronized (sessionLock(login.sessionId)) {
+            sessions.put(login.sessionId, sessionTokens(login));
+        }
         return login;
+    }
+
+    private static Object[] newLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) locks[i] = new Object();
+        return locks;
+    }
+
+    private Object sessionLock(String sessionId) {
+        return sessionLocks[Math.floorMod(sessionId.hashCode(), sessionLocks.length)];
     }
 
     /**
@@ -323,11 +454,9 @@ public final class RelyingParty {
      */
     public Credentials sessionAccessToken(String sessionId) {
         if (!text(sessionId)) throw new OidcError("session", "there is no session identifier");
-        Object lock = sessionLocks.computeIfAbsent(sessionId, id -> new Object());
-        synchronized (lock) {
+        synchronized (sessionLock(sessionId)) {
             SessionTokens cached = sessions.get(sessionId);
             if (cached == null) {
-                sessionLocks.remove(sessionId, lock);
                 throw new OidcError("session", "there are no tokens for this session");
             }
             long now = System.currentTimeMillis();
@@ -349,6 +478,12 @@ public final class RelyingParty {
                 throw new OidcError("session", "the session's refresh was refused: " + err.getMessage(), err, err.oauthError);
             }
             SessionTokens next = sessionTokens(refreshed);
+            // removeSession() takes this lock, so the session cannot end while
+            // the refresh runs; the check guards a store that something else
+            // (another process sharing it) emptied meanwhile.
+            if (sessions.get(sessionId) == null) {
+                throw new OidcError("session", "the session ended while its tokens were refreshed");
+            }
             sessions.put(sessionId, next);
             return credentialsOf(next);
         }
@@ -362,8 +497,11 @@ public final class RelyingParty {
      */
     public void removeSession(String sessionId) {
         if (!text(sessionId)) return;
-        sessions.remove(sessionId);
-        sessionLocks.remove(sessionId);
+        // The refresh's lock: a refresh in progress finishes (or fails) first,
+        // and then this removal wins.
+        synchronized (sessionLock(sessionId)) {
+            sessions.remove(sessionId);
+        }
     }
 
     private static SessionTokens sessionTokens(Login login) {
@@ -422,13 +560,22 @@ public final class RelyingParty {
         if (cached != null && cached.scope.equals(scope) && cached.until > now) {
             return cached.token;
         }
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("grant_type", "client_credentials");
-        body.put("scope", scope);
-        Credentials minted = credentialsFrom(token(body));
-        long until = minted.expiresAt != null ? minted.expiresAt.getTime() - 30_000 : now + 60_000;
-        clientCredentials = new CachedCredentials(scope, minted, until);
-        return minted;
+        // Single-flight: the callers that found no usable token wait here, and
+        // all but the first find the token the first one obtained.
+        synchronized (clientCredentialsLock) {
+            now = System.currentTimeMillis();
+            cached = clientCredentials;
+            if (cached != null && cached.scope.equals(scope) && cached.until > now) {
+                return cached.token;
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("grant_type", "client_credentials");
+            body.put("scope", scope);
+            Credentials minted = credentialsFrom(token(body));
+            long until = minted.expiresAt != null ? minted.expiresAt.getTime() - 30_000 : now + 60_000;
+            clientCredentials = new CachedCredentials(scope, minted, until);
+            return minted;
+        }
     }
 
     /**
@@ -561,7 +708,8 @@ public final class RelyingParty {
         checks.put("issuer", metadata.get("issuer"));
         checks.put("clientId", config.get("clientId"));
         checks.put("algorithms", extra.get("algorithms") == null ? algorithms : extra.get("algorithms"));
-        checks.put("jwks", keys(false));
+        List<Map<String, Object>> keysUsed = keys();
+        checks.put("jwks", keysUsed);
         checks.put("clockToleranceSec", config.get("clockToleranceSec"));
         checks.put("maxIdTokenAgeSec", config.get("maxIdTokenAgeSec"));
         checks.put("requireTypAndAtHash", config.get("requireIdTokenTypAndAtHash") != Boolean.FALSE);
@@ -574,16 +722,32 @@ public final class RelyingParty {
             return IdToken.validate(token, checks);
         } catch (OidcError err) {
             if (!"signature".equals(err.code)) throw err;
-            jwks = null;
-            checks.put("jwks", keys(true));
+            checks.put("jwks", refreshKeys(keysUsed));
             return IdToken.validate(token, checks);
         }
     }
 
-    private List<Map<String, Object>> keys(boolean force) {
-        if (!force && jwks != null) return jwks;
-        jwks = IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls());
-        return jwks;
+    /** The cached keys, fetched once when there are none. */
+    private List<Map<String, Object>> keys() {
+        List<Map<String, Object>> current = jwks;
+        if (current != null) return current;
+        synchronized (jwksLock) {
+            if (jwks == null) jwks = List.copyOf(IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls()));
+            return jwks;
+        }
+    }
+
+    /**
+     * Fetches the keys again because {@code stale} did not verify a
+     * signature, unless another thread already replaced {@code stale}: then
+     * its keys are used, and the provider is asked once, not once per thread.
+     */
+    private List<Map<String, Object>> refreshKeys(List<Map<String, Object>> stale) {
+        synchronized (jwksLock) {
+            if (jwks != null && jwks != stale) return jwks;
+            jwks = List.copyOf(IdToken.fetchJwks(String.valueOf(metadata.get("jwks_uri")), tls()));
+            return jwks;
+        }
     }
 
     private Map<String, Object> copy(Map<String, ?> body) {
