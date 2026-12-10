@@ -80,7 +80,7 @@ from configure_iya_sts import (  # noqa: E402
     ATTRIBUTE_PROTECTED, PEP_EVENT, SSF_ROLES, TEST_ATTRIBUTE, TEST_ATTRIBUTE_VALUE, orders_policy, user_attributes,
 )
 
-PEP_NAME = "pep-oidc-demo"
+PEP_NAME = "pep-oidc-caep-risc-java-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_LOCAL_CONFIG = "oidc.pep-local.json"
 DENIED_USER = "oidc-demo-denied"
