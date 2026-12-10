@@ -52,7 +52,6 @@ TABLE = ROOT / "library" / "src" / "test" / "resources" / "authzen_cases.json"
 CONTAINER = "iya-sts-live-" + live.PROFILE["repo"] + "-authzen"
 M2_VOLUME = live.PROFILE["repo"] + "-authzen-m2"
 TARGET_VOLUME = live.PROFILE["repo"] + "-authzen-target"
-PEP_PIN = "f2f30bda59f2a9254cf286e096bf95d380b4587c"
 MODES = ("central", "local")
 
 
@@ -180,21 +179,11 @@ def run_java(work):
     """The live JUnit method, on the host network, against plan.json.
 
     Source is mounted read-only. Classes go to a volume, so the worktree's
-    target/ stays untouched. iya-pep is installed into a named repository
-    volume at the same pin as the image, and only when that jar is absent.
+    target/ stays untouched. iya-pep 0.1.0 resolves from Maven Central into
+    a named repository volume, as in the image.
     """
     inner = f"""
 set -eu
-if [ ! -f /m2/com/iyasec/iya-pep/0.1.0/iya-pep-0.1.0.jar ]; then
-  apt-get update
-  apt-get install -y --no-install-recommends git
-  rm -rf /var/lib/apt/lists/*
-  git init /opt/iya-pep
-  git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git
-  git -C /opt/iya-pep fetch --depth 1 origin {PEP_PIN}
-  git -C /opt/iya-pep checkout --detach FETCH_HEAD
-  mvn -B -f /opt/iya-pep/pom.xml -DskipTests -Dmaven.repo.local=/m2 install
-fi
 mvn -B -f /src/library/pom.xml -Dmaven.repo.local=/m2 -Dproject.build.directory=/target -Dsurefire.useFile=false -Dsurefire.failIfNoTests=true -Dtest=com.iyasec.oidc.AuthzenTest#liveCentralEqualsLocal test
 """
     command = [
