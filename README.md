@@ -28,7 +28,7 @@ These defaults and checks apply whether the relying party is created from a file
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a pushed authorization endpoint, and always when it sets `require_pushed_authorization_requests`. `always` fails at creation without the endpoint. `never` fails at creation when the provider requires PAR. |
 | `dpop` | `auto` | RFC 9449. `auto` uses DPoP when the provider's `dpop_signing_alg_values_supported` includes ES256. `always` fails at creation otherwise. `never` sends no proofs. |
 | `dpopKey` | unset | A P-256 private key in PEM (PKCS#8 or SEC 1), as the PEM itself, `file:<path>`, `env:<NAME>` or a path. Unset, the key is generated when the relying party is created and held in memory only. Name one when several processes share sessions. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, narrowed to the ones the provider advertises: any of the [signature algorithms](#signature-algorithms). `none` is refused. A symmetric algorithm (HS256, HS384, HS512) is accepted only when it is named here, and then the client secret must be at least 32, 48 or 64 octets (RFC 7518 section 3.2). |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, narrowed to the ones the provider advertises: any of the [signature algorithms](#signature-algorithms). `none` is refused. A symmetric algorithm (HS256, HS384, HS512) is accepted only when it is named here, and then the client secret must be at least as long as the hash ([signature algorithms](#signature-algorithms)). |
 | `idTokenSignedResponseAlg` | unset | One pinned algorithm. It must be advertised, and it replaces the list above. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt`, and when the token response has an access token the ID token must carry a matching `at_hash`. `false` checks both only when present. |
 | `acrValues` | unset | `acr_values` for every authorization request (a string or a list). `AuthorizeOptions.acrValues` overrides it per request. |
@@ -99,24 +99,45 @@ The section is off unless present. A section without `mode` is `local`. `Decisio
 
 ## Signature algorithms
 
-Every Security Event Token and ID token is verified with a key from the published JWKS, chosen by `kid`, and the key must fit the algorithm: an `EC` key on the algorithm's curve, an `OKP` key on Ed25519 or Ed448, an `AKP` key (RFC 9964) whose `alg` is the algorithm. `none` is refused, and so is HMAC on a Security Event Token.
+This is the one list of what the library verifies. `idTokenSigningAlgs` may name any of these (default `["RS256"]`, narrowed to what the provider advertises); a Security Event Token may use any but the HMAC ones.
 
-| Family | `alg` |
-|---|---|
-| RSA (2048 bits or more) | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` |
-| ECDSA (raw `r\|\|s`) | `ES256` `ES384` `ES512`, and `ES256K` (secp256k1, RFC 8812) |
-| EdDSA | `EdDSA` on Ed25519 or Ed448 (the key's `crv` decides, RFC 8037), and `Ed25519` |
-| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` |
-| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` |
-| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07; both halves must verify) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519`, and from -03 `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`. The ECDSA composites read the -07 form (`0x04\|\|x\|\|y`, DER signature) and the -03 form (`x\|\|y`, `r\|\|s`) |
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5, SHA-256 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `RS384` | RSASSA-PKCS1-v1_5, SHA-384 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `RS512` | RSASSA-PKCS1-v1_5, SHA-512 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `PS384` | RSASSA-PSS, SHA-384 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `PS512` | RSASSA-PSS, SHA-512 | Security Event Tokens, ID tokens | RSA key of 2048 bits or more |
+| `ES256` | ECDSA P-256, SHA-256 | Security Event Tokens, ID tokens | raw `r\|\|s` |
+| `ES384` | ECDSA P-384, SHA-384 | Security Event Tokens, ID tokens | raw `r\|\|s` |
+| `ES512` | ECDSA P-521, SHA-512 | Security Event Tokens, ID tokens | raw `r\|\|s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | Security Event Tokens, ID tokens | Bouncy Castle |
+| `EdDSA` | EdDSA (RFC 8037) | Security Event Tokens, ID tokens | Ed25519 and Ed448: the key's `crv` decides |
+| `Ed25519` | EdDSA on Ed25519 | Security Event Tokens, ID tokens | fully specified name |
+| `ML-DSA-44` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID tokens | `AKP` key; Bouncy Castle |
+| `ML-DSA-65` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID tokens | `AKP` key; Bouncy Castle |
+| `ML-DSA-87` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID tokens | `AKP` key; Bouncy Castle |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205) | Security Event Tokens, ID tokens | `AKP` key; Bouncy Castle |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205) | Security Event Tokens, ID tokens | `AKP` key; Bouncy Castle |
+| `ML-DSA-44-ES256` | Composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID tokens | -07 and -03 encodings |
+| `ML-DSA-65-ES256` | Composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID tokens | -07 and -03 encodings |
+| `ML-DSA-65-ES384` | Composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID tokens | -07 and -03 encodings |
+| `ML-DSA-87-ES384` | Composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID tokens | -07 and -03 encodings |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA + Ed25519 | Security Event Tokens, ID tokens | -07 and -03 name |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA + Ed25519 | Security Event Tokens, ID tokens | -03 name |
+| `ML-DSA-87-Ed448` | Composite ML-DSA + Ed448 | Security Event Tokens, ID tokens | -03 name |
+| `HS256` | HMAC SHA-256 | ID tokens only, when named | client secret of at least 32 octets |
+| `HS384` | HMAC SHA-384 | ID tokens only, when named | client secret of at least 48 octets |
+| `HS512` | HMAC SHA-512 | ID tokens only, when named | client secret of at least 64 octets |
 
-`idTokenSigningAlgs` may name any of these, and `HS256` `HS384` `HS512` (keyed with the client secret) for ID tokens only. The default stays `["RS256"]`, narrowed to what the provider advertises.
-
-An HMAC ID token is refused before its MAC is computed when the client secret, counted in UTF-8 octets, is shorter than the hash output, as RFC 7518 section 3.2 requires: at least 32 octets for HS256, 48 for HS384 and 64 for HS512. The error is the usual ID token `signature` error, for example `the client secret is 11 octets; HS256 needs at least 32 (RFC 7518 section 3.2)`. A client registered with a shorter secret cannot use HMAC ID tokens: give it a new secret of at least that length at the provider and update `clientSecret`.
-
-`at_hash` and `c_hash` use iya-sts's hash for each algorithm (`IdToken.claimHash`), an explicit table and never the digits in the name: SHA-256 for RS/PS/ES/HS 256, ES256K, ML-DSA-44, both SLH-DSA, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for the 384s, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for the 512s, `EdDSA` on either curve, `Ed25519`, ML-DSA-87 and the two Ed25519 composites; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else. The claim is base64url of the left half.
-
-RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA, and this library's bytecode is 17. `JwsAlgorithms.ASYMMETRIC` is the list. The suite runs the interop vectors iya-sts signed (`library/src/test/resources/sig-interop-vectors`) and fails when a listed algorithm has no vector that verifies.
+- **Composites:** draft-ietf-jose-pq-composite-sigs. The ECDSA composites are read in the -07 form (`0x04||x||y` key, DER signature) and the -03 form (`x||y`, `r||s`); both halves must verify. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. The `ML-DSA-*` names are registered (RFC 9964); the composite names are draft names.
+- **Keys:** chosen from the published JWKS by `kid`, and the key must fit the algorithm: an `RSA` key of 2048 bits or more, an `EC` key on the algorithm's curve, an `OKP` key on Ed25519 or Ed448, an `AKP` key (RFC 9964) whose `alg` is the algorithm.
+- **Refused:** `none`, and HMAC on a Security Event Token. HMAC on an ID token only when named.
+- **HMAC client secret:** the key is the client secret's UTF-8 octets, and it must be at least as long as the hash output, as RFC 7518 section 3.2 requires: 32 octets for `HS256`, 48 for `HS384`, 64 for `HS512`. A shorter secret is refused before any MAC is computed, with the usual ID token `signature` error, for example `the client secret is 11 octets; HS256 needs at least 32 (RFC 7518 section 3.2)`. A client registered with a shorter secret needs a new one: issue it a secret of at least that length at the provider and update `clientSecret`.
+- **`at_hash` and `c_hash`:** iya-sts's hash for each algorithm (`IdToken.claimHash`), an explicit table and never the digits in the name: SHA-256 for RS/PS/ES/HS 256, ES256K, ML-DSA-44, both SLH-DSA, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for the 384s, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for the 512s, `EdDSA` on either curve, `Ed25519`, ML-DSA-87 and the two Ed25519 composites; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else. The claim is base64url of the left half.
+- **Runtime:** Java 17 or later (bytecode 17). RSA, ECDSA on the NIST curves, EdDSA and HMAC run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), with no security provider registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA. `JwsAlgorithms.ASYMMETRIC` is the asymmetric list.
+- **Interop:** `SignatureVectorsTest` verifies the vectors iya-sts's own signer produced (`library/src/test/resources/sig-interop-vectors`) and fails when an allowed algorithm has no vector that verifies; `IdTokenAlgorithmsTest` signs an ID token with every accepted algorithm and validates it, and checks the HMAC secret minimum.
 
 ## Errors
 
