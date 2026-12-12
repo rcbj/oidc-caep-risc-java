@@ -5,11 +5,11 @@ package com.iyasec.oidc.ssf;
 import com.iyasec.oidc.Caught;
 import com.iyasec.oidc.Codec;
 import com.iyasec.oidc.Jsons;
+import com.iyasec.oidc.JwsAlgorithms;
 import com.iyasec.oidc.JwsCrypto;
 import com.iyasec.oidc.OidcError;
 
 import java.nio.charset.StandardCharsets;
-import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,7 +56,7 @@ public final class SecEvent {
             boolean kidOk = kid == null || kid.equals(jwk.get("kid"));
             boolean useOk = jwk.get("use") == null || "sig".equals(jwk.get("use"));
             boolean algOk = jwk.get("alg") == null || alg.equals(jwk.get("alg"));
-            if (kidOk && spec[0].equals(jwk.get("kty")) && useOk && algOk) candidates.add(jwk);
+            if (kidOk && JwsAlgorithms.keyFits(jwk, alg) && useOk && algOk) candidates.add(jwk);
         }
         if (candidates.isEmpty()) {
             String suffix = kid == null ? "" : " with kid " + kid;
@@ -71,8 +71,7 @@ public final class SecEvent {
         }
         byte[] data = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
         for (Map<String, Object> jwk : candidates) {
-            PublicKey key = JwsCrypto.publicKey(jwk);
-            if (JwsCrypto.verify(key, alg, data, signature)) {
+            if (JwsAlgorithms.verify(jwk, alg, data, signature)) {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("header", header);
                 out.put("payload", payload);
