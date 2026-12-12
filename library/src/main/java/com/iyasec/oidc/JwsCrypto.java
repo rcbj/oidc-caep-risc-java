@@ -176,9 +176,21 @@ public final class JwsCrypto {
         return verifyAny(key, alg, input, signature);
     }
 
+    /**
+     * The shortest key RFC 7518 section 3.2 allows for an HMAC algorithm: the hash's output size
+     * (HS256 32, HS384 48, HS512 64 octets). 0 for any other algorithm.
+     */
+    public static int hmacMinimumKeyOctets(String alg) {
+        String[] spec = ALGS.get(alg);
+        if (spec == null || !"hmac".equals(spec[2])) return 0;
+        return Integer.parseInt(spec[1].substring(4)) / 8;
+    }
+
+    /** Verifies an HMAC; false for a secret shorter than {@link #hmacMinimumKeyOctets}. */
     public static boolean verifyHmac(byte[] secret, String alg, byte[] input, byte[] signature) {
         String[] spec = ALGS.get(alg);
         if (spec == null || !"hmac".equals(spec[2]) || secret == null) return false;
+        if (secret.length < hmacMinimumKeyOctets(alg)) return false;
         try {
             return MessageDigest.isEqual(mac(spec[1], secret, input), signature);
         } catch (Exception err) {

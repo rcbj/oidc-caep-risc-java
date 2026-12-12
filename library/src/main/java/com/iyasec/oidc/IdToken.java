@@ -196,7 +196,16 @@ public final class IdToken {
             Caught.error(err);
             throw new OidcError("signature", "the ID token is not a compact JWS: " + err, err);
         }
-        if (alg.startsWith("HS")) return JwsCrypto.verifyHmac(secret.getBytes(StandardCharsets.UTF_8), alg, input, signature);
+        if (alg.startsWith("HS")) {
+            // RFC 7518 section 3.2: the key is at least the hash's size, checked before any MAC is computed.
+            byte[] key = secret.getBytes(StandardCharsets.UTF_8);
+            int size = JwsCrypto.hmacMinimumKeyOctets(alg);
+            if (key.length < size) {
+                throw new OidcError("signature", "the ID token was refused: the client secret is " + key.length
+                        + " octets; " + alg + " needs at least " + size + " (RFC 7518 section 3.2)");
+            }
+            return JwsCrypto.verifyHmac(key, alg, input, signature);
+        }
         Map<String, Object> header = part(token, 0);
         String kid = header.get("kid") instanceof String text ? text : null;
         List<Map<String, Object>> keys = candidates(jwks, alg, kid);
