@@ -112,6 +112,8 @@ Every Security Event Token and ID token is verified with a key from the publishe
 
 `idTokenSigningAlgs` may name any of these, and `HS256` `HS384` `HS512` (keyed with the client secret) for ID tokens only. The default stays `["RS256"]`, narrowed to what the provider advertises.
 
+`at_hash` and `c_hash` use iya-sts's hash for each algorithm (`IdToken.claimHash`), an explicit table and never the digits in the name: SHA-256 for RS/PS/ES/HS 256, ES256K, ML-DSA-44, both SLH-DSA, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for the 384s, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for the 512s, `EdDSA` on either curve, `Ed25519`, ML-DSA-87 and the two Ed25519 composites; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else. The claim is base64url of the left half.
+
 RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA, and this library's bytecode is 17. `JwsAlgorithms.ASYMMETRIC` is the list. The suite runs the interop vectors iya-sts signed (`library/src/test/resources/sig-interop-vectors`) and fails when a listed algorithm has no vector that verifies.
 
 ## Errors
