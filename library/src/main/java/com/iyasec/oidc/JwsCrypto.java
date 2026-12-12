@@ -33,9 +33,8 @@ import java.util.Set;
 
 /** JWS sign and verify. HMAC is used only when an ID token names it. */
 public final class JwsCrypto {
-    public static final List<String> SUPPORTED = List.of(
-            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
-            "ES256", "ES384", "ES512", "EdDSA", "Ed25519");
+    /** Every asymmetric algorithm this library verifies, in order of preference (JwsAlgorithms.ASYMMETRIC). */
+    public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
 
     private static final Map<String, String[]> ALGS = new LinkedHashMap<>();
     private static final byte[] ED25519_X509_PREFIX = new byte[] {
@@ -54,6 +53,10 @@ public final class JwsCrypto {
         put("ES512", "EC", "SHA-512", "p1363");
         put("EdDSA", "OKP", "", "eddsa");
         put("Ed25519", "OKP", "", "eddsa");
+        // Verified only (JwsAlgorithms); this library does not sign with them.
+        for (String name : JwsAlgorithms.ASYMMETRIC) {
+            if (!ALGS.containsKey(name)) put(name, JwsAlgorithms.keyType(name), "", "verify-only");
+        }
         put("HS256", "oct", "SHA-256", "hmac");
         put("HS384", "oct", "SHA-384", "hmac");
         put("HS512", "oct", "SHA-512", "hmac");

@@ -6,7 +6,7 @@ A confidential OpenID Connect relying party for a traditional Java application, 
 
 The license is the MIT License in `LICENSE`. A pull request merged into `main` publishes the library (`library/` only; the demo never) to Maven Central after the test workflow succeeds on that commit. A direct push does not. `publish.yml` runs `mvn -Prelease -f library/pom.xml deploy` in the Maven container: the `release` profile adds the sources and javadoc jars, a GPG signature on every file, and the Central publishing plugin, which uploads, publishes and waits until the release is live. Maven Central has no trusted publishing, so the job uses four repository secrets: `CENTRAL_TOKEN_USERNAME` and `CENTRAL_TOKEN_PASSWORD` (a Central Portal user token) and `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` (the release signing key, whose public half is on a public key server). A release happens when the library's files changed since the last release's tag: `publish.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. `-Dcentral.skipPublishing=true` builds and signs everything and uploads nothing. `develop` may be ahead of `main`. The library depends on `com.iyasec:iya-pep` 0.1.0 by version, which has been on Maven Central since 2026-12-02, so the PEP work may merge to `main`.
 
-Bytecode 17 (`maven.compiler.release` 17). The test image is `maven:3.9-eclipse-temurin-26`. The runtime image is `eclipse-temurin:25-jre`. JSON is Jackson. Signatures are verified with the JDK (`Signature` and `Mac`). Do not wrap Spring Security, the Nimbus OIDC SDK, or Authlib.
+Bytecode 17 (`maven.compiler.release` 17). The test image is `maven:3.9-eclipse-temurin-26`. The runtime image is `eclipse-temurin:25-jre`. JSON is Jackson. Signatures are verified with the JDK (`Signature` and `Mac`), and with Bouncy Castle's lightweight API for ES256K, ML-DSA, SLH-DSA and the composites (`JwsAlgorithms`). Do not wrap Spring Security, the Nimbus OIDC SDK, or Authlib.
 
 ## Layout
 
@@ -61,6 +61,10 @@ The guide is `docs/remote-pep.md`. `scripts/configure_iya_sts.py --pep` and `scr
 ## Credentials
 
 README.md's `## Credentials` (the application's own, the embedded PEP's, install-time only, trust material, development and product) lists every key, certificate, password and secret, where each lives and how to rotate it. `docs/remote-pep.md`'s `## Credentials` has the PEP half in detail: the account, the key, the three token audiences and scopes, and why the key must differ. Keep both in step with `scripts/configure_iya_sts.py`, `Config` (the `pep` section and `ssf.addSubjects`), `PepWiring` (the key check) and `RelyingParty.create`.
+
+## Signature algorithms
+
+`JwsAlgorithms` verifies every asymmetric JWS algorithm iya-sts signs: RS/PS/ES 256/384/512, ES256K, `EdDSA` on Ed25519 and Ed448 (the key's `crv` decides) and `Ed25519`, ML-DSA-44/65/87, SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s, and the seven composite ML-DSA algorithms (-07 and -03 ECDSA encodings). The key must fit the algorithm (`keyFits`). RSA, NIST ECDSA and EdDSA are the JDK's; ES256K, ML-DSA (with the composite Label as context), SLH-DSA and SHAKE256 are Bouncy Castle's lightweight API (`bcprov-jdk18on`), no provider registered. `SignatureVectorsTest` runs the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fails when an allow-listed algorithm has no passing vector. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough. `idTokenSigningAlgs` may also name HS256/384/512 (client secret); `IdTokenAlgorithmsTest` signs an ID token with every accepted algorithm and validates it.
 
 ## Errors
 

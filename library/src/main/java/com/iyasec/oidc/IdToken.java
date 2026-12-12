@@ -4,7 +4,6 @@ package com.iyasec.oidc;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -169,13 +168,7 @@ public final class IdToken {
         List<Map<String, Object>> keys = candidates(jwks, alg, kid);
         if (keys.isEmpty()) throw new OidcError("signature", "signature verification failed: no applicable key");
         for (Map<String, Object> jwk : keys) {
-            PublicKey key;
-            try {
-                key = JwsCrypto.publicKey(jwk);
-            } catch (OidcError err) {
-                continue;
-            }
-            if (JwsCrypto.verify(key, alg, input, signature)) return true;
+            if (JwsAlgorithms.verify(jwk, alg, input, signature)) return true;
         }
         return false;
     }
@@ -186,7 +179,7 @@ public final class IdToken {
         if (spec == null || jwks == null) return found;
         for (Map<String, Object> jwk : jwks) {
             if (kid != null && !kid.equals(jwk.get("kid"))) continue;
-            if (!spec[0].equals(jwk.get("kty"))) continue;
+            if (!JwsAlgorithms.keyFits(jwk, alg)) continue;
             if (jwk.get("use") != null && !"sig".equals(jwk.get("use"))) continue;
             if (jwk.get("alg") != null && !alg.equals(jwk.get("alg"))) continue;
             found.add(jwk);
