@@ -81,6 +81,48 @@ class IdTokenAlgorithmsTest {
         }
     }
 
+    @Test
+    void anHmacSecretOneOctetShortOfTheHashIsRefused() {
+        for (String alg : List.of("HS256", "HS384", "HS512")) {
+            int size = Integer.parseInt(alg.substring(2)) / 8;
+            String secret = "s".repeat(size - 1);
+            String token = idToken(alg, hmacSigner(alg, secret));
+            Map<String, Object> checks = hmacChecks(alg, secret);
+            OidcError err = assertThrows(OidcError.class, () -> IdToken.validate(token, checks), alg);
+            assertEquals("signature", err.code, alg);
+            assertTrue(err.getMessage().contains("the client secret is " + (size - 1) + " octets; " + alg
+                    + " needs at least " + size + " (RFC 7518 section 3.2)"), err.getMessage());
+        }
+    }
+
+    @Test
+    void anHmacSecretExactlyTheHashLengthVerifies() {
+        for (String alg : List.of("HS256", "HS384", "HS512")) {
+            String secret = "s".repeat(Integer.parseInt(alg.substring(2)) / 8);
+            String token = idToken(alg, hmacSigner(alg, secret));
+            assertEquals("user-1", IdToken.validate(token, hmacChecks(alg, secret)).get("sub"), alg);
+        }
+    }
+
+    @Test
+    void theLengthIsCountedInOctetsNotCharacters() {
+        // 31 characters, 32 octets in UTF-8: long enough for HS256.
+        String secret = "\u00e9" + "s".repeat(30);
+        assertEquals(32, secret.getBytes(StandardCharsets.UTF_8).length);
+        String token = idToken("HS256", hmacSigner("HS256", secret));
+        assertEquals("user-1", IdToken.validate(token, hmacChecks("HS256", secret)).get("sub"));
+    }
+
+    private static Signer hmacSigner(String alg, String secret) {
+        return new Signer(Map.of(), data -> hmac("HmacSHA" + alg.substring(2), secret, data));
+    }
+
+    private static Map<String, Object> hmacChecks(String alg, String secret) {
+        Map<String, Object> checks = checks(alg, null);
+        checks.put("clientSecret", secret);
+        return checks;
+    }
+
     /** Signs an ID token with a fresh key and validates it; a flipped signature octet must fail. */
     static boolean roundTrip(String alg) throws Exception {
         Signer signer = signer(alg);
@@ -291,9 +333,13 @@ class IdTokenAlgorithmsTest {
     }
 
     private static byte[] hmac(String name, byte[] data) {
+        return hmac(name, SECRET, data);
+    }
+
+    private static byte[] hmac(String name, String secret, byte[] data) {
         try {
             javax.crypto.Mac mac = javax.crypto.Mac.getInstance(name);
-            mac.init(new javax.crypto.spec.SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), name));
+            mac.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), name));
             return mac.doFinal(data);
         } catch (Exception err) {
             throw new IllegalStateException(err);
