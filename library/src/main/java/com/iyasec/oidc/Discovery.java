@@ -51,7 +51,10 @@ public final class Discovery {
             if (doc.containsKey(key) && doc.get(key) != null) metadata.put(key, mustBeUrl(doc.get(key), key));
         }
         for (String key : List.of("token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
-                "grant_types_supported", "dpop_signing_alg_values_supported", "acr_values_supported")) {
+                "grant_types_supported", "dpop_signing_alg_values_supported", "acr_values_supported",
+                "token_endpoint_auth_signing_alg_values_supported",
+                "id_token_encryption_alg_values_supported", "id_token_encryption_enc_values_supported",
+                "userinfo_encryption_alg_values_supported", "userinfo_encryption_enc_values_supported")) {
             if (doc.containsKey(key) && doc.get(key) != null) {
                 List<Object> items = Jsons.list(doc.get(key));
                 if (items == null) throw new OidcError("discovery", key + " must be an array");

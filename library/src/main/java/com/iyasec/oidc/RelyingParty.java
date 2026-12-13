@@ -25,7 +25,11 @@ public final class RelyingParty {
 
     private final Map<String, Object> config;
     private final Map<String, Object> metadata;
-    private final PrivateKey key;
+    private final ClientKey key;
+    /** The {@code private_key_jwt} assertion's algorithm, or null. */
+    private final String assertionAlg;
+    /** The client's private JWE decryption keys (empty: an encrypted token is refused). */
+    private final List<Map<String, Object>> decryptionKeys;
     private final List<String> algorithms;
     /**
      * The provider's keys: an immutable list, published whole. A refresh is
@@ -51,10 +55,14 @@ public final class RelyingParty {
      */
     private final Object[] sessionLocks = newLocks(64);
 
-    private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, PrivateKey key, Dpop dpop, Pep pep) {
+    private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, ClientKey key, String assertionAlg, Dpop dpop, Pep pep) {
         this.config = config;
         this.metadata = metadata;
         this.key = key;
+        this.assertionAlg = assertionAlg;
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> keys = config.get("decryptionKeys") instanceof List<?> list ? (List<Map<String, Object>>) list : List.of();
+        this.decryptionKeys = keys;
         this.dpop = dpop;
         this.pep = pep;
         this.algorithms = Discovery.idTokenAlgorithms(list(metadata.get("id_token_signing_alg_values_supported")),
@@ -130,9 +138,14 @@ public final class RelyingParty {
         if (("always".equals(parMode) || parRequired) && !text(metadata.get("pushed_authorization_request_endpoint"))) {
             throw new OidcError("discovery", "pushed authorization requests are required, and the provider has no pushed authorization endpoint");
         }
-        PrivateKey key = text(config.get("privateKeyPem"))
-                ? JwsCrypto.loadPrivateKey(String.valueOf(config.get("privateKeyPem")), config.get("privateKeyAlg") == null ? "RS256" : String.valueOf(config.get("privateKeyAlg")))
-                : null;
+        ClientKey key = null;
+        String assertionAlg = null;
+        if (text(config.get("privateKeyPem"))) {
+            key = ClientKey.parse(String.valueOf(config.get("privateKeyPem")));
+            List<String> advertised = metadata.get("token_endpoint_auth_signing_alg_values_supported") instanceof List<?>
+                    ? strings(metadata.get("token_endpoint_auth_signing_alg_values_supported")) : null;
+            assertionAlg = key.choose(string(config.get("privateKeyAlg")), advertised, "privateKeyAlg");
+        }
         Dpop dpop = dpopFor(config, metadata);
         // com.iyasec:iya-pep is optional. Without a pep section nothing here
         // touches it, so a build without the package works; a section
@@ -142,7 +155,7 @@ public final class RelyingParty {
             PepSupport.require();
             pep = PepWiring.buildAndStart(config, metadata, dpop);
         }
-        return new RelyingParty(config, metadata, key, dpop, pep);
+        return new RelyingParty(config, metadata, key, assertionAlg, dpop, pep);
     }
 
     /**
@@ -240,15 +253,32 @@ public final class RelyingParty {
         if ("never".equals(mode)) return null;
         boolean advertised = metadata.get("dpop_signing_alg_values_supported") instanceof List<?>;
         List<String> algs = strings(metadata.get("dpop_signing_alg_values_supported"));
-        if (!advertised || !algs.contains(Dpop.ALG)) {
+        String requested = string(config.get("dpopAlg"));
+        // The key is read (and a bad one refused) even when the provider turns DPoP off.
+        ClientKey key = text(config.get("dpopKey")) ? ClientKey.parse(String.valueOf(config.get("dpopKey"))) : null;
+        if (!advertised) {
+            if ("always".equals(mode)) throw new OidcError("discovery", "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported");
+            return null;
+        }
+        String wanted = requested != null ? requested : key != null ? null : Dpop.ALG;
+        if (key == null && wanted != null && !algs.contains(wanted)) {
             if ("always".equals(mode)) {
-                throw new OidcError("discovery", advertised
-                        ? "dpop is always, and the provider does not accept ES256 proofs (" + String.join(", ", algs) + ")"
-                        : "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported");
+                throw new OidcError("discovery", "dpop is always, and the provider does not accept " + wanted + " proofs (" + String.join(", ", algs) + ")");
             }
             return null;
         }
-        return text(config.get("dpopKey")) ? Dpop.fromPem(String.valueOf(config.get("dpopKey"))) : Dpop.generate();
+        if (key == null) return Dpop.generate(wanted);
+        String alg;
+        try {
+            alg = key.choose(requested, algs, "dpopAlg");
+        } catch (OidcError err) {
+            if (!"always".equals(mode) && requested == null) {
+                Caught.warn(err);
+                return null;
+            }
+            throw new OidcError("discovery", "dpop: " + err.getMessage(), err);
+        }
+        return Dpop.of(key, alg);
     }
 
     /**
@@ -612,7 +642,8 @@ public final class RelyingParty {
             Map<String, Object> extra = new LinkedHashMap<>();
             extra.put("algorithms", algorithms);
             extra.put("requireTypAndAtHash", false);
-            claims = idToken(answer.body().strip(), extra);
+            String body = answer.body().strip();
+            claims = idToken(Jwe.isJwe(body) ? decrypted(body) : body, extra);
         } else {
             Object body;
             try {
@@ -703,7 +734,34 @@ public final class RelyingParty {
         return withQuery(String.valueOf(metadata.get("end_session_endpoint")), query);
     }
 
+    /**
+     * A nested JWT (signed, then encrypted to this client): the inner JWS, which the
+     * caller then verifies like any signed token. Refused when no decryption key is
+     * configured.
+     */
+    private String decrypted(String token) {
+        if (decryptionKeys.isEmpty()) {
+            throw new OidcError("validation", "the provider sent an encrypted token, and no decryptionKeys are configured");
+        }
+        return Jwe.decryptNested(token, decryptionKeys, config.get("allowCbcJwe") == Boolean.TRUE);
+    }
+
+    /**
+     * The public halves of the configured decryption keys, as a JWK Set to register
+     * with the provider (in the client's {@code jwks}, or served at its {@code jwks_uri}).
+     *
+     * @return {@code {"keys":[...]}}; empty when no decryption keys are configured
+     */
+    public Map<String, Object> encryptionJwks() {
+        List<Object> keys = new ArrayList<>();
+        for (Map<String, Object> key : decryptionKeys) keys.add(Jwe.publicJwk(key));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("keys", keys);
+        return out;
+    }
+
     private Map<String, Object> idToken(String token, Map<String, Object> extra) {
+        if (Jwe.isJwe(token)) token = decrypted(token);
         Map<String, Object> checks = new LinkedHashMap<>();
         checks.put("issuer", metadata.get("issuer"));
         checks.put("clientId", config.get("clientId"));
@@ -771,7 +829,7 @@ public final class RelyingParty {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("access_token", access);
         out.put("token_type", tokenType);
-        if (parsed.get("id_token") instanceof String id) out.put("id_token", id);
+        if (parsed.get("id_token") instanceof String id) out.put("id_token", Jwe.isJwe(id) ? decrypted(id) : id);
         if (parsed.get("refresh_token") instanceof String refresh) out.put("refresh_token", refresh);
         if (parsed.get("expires_in") instanceof Number expires) out.put("expires_in", expires);
         if (parsed.get("scope") instanceof String scope) out.put("scope", scope);
@@ -785,7 +843,7 @@ public final class RelyingParty {
             headers.put("accept", "application/json");
             headers.put("content-type", "application/x-www-form-urlencoded");
             Map<String, Object> fields = new LinkedHashMap<>(body);
-            ClientAuth.apply(config, key, fields, headers, String.valueOf(metadata.get("issuer")));
+            ClientAuth.apply(config, key, assertionAlg, fields, headers, String.valueOf(metadata.get("issuer")));
             if (dpop != null) headers.put("dpop", dpop.proof("POST", url, null));
             answer = Http.send(url, "POST", headers, Codec.formBody(fields).getBytes(StandardCharsets.UTF_8), tls(), "protocol");
             if (dpop == null) break;

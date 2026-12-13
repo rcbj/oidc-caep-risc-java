@@ -93,12 +93,13 @@ public final class Config {
         if (truthy(doc.get("clientSecret"))) clientSecret = secretValue(String.valueOf(doc.get("clientSecret")), baseDir, "the client secret");
         if (needsSecret && (clientSecret == null || clientSecret.isEmpty())) throw new OidcError("config", method + " needs clientSecret");
         String privateKeyPem = null;
-        if (truthy(doc.get("privateKey"))) privateKeyPem = keyValue(String.valueOf(doc.get("privateKey")), baseDir, "the private key");
+        if (truthy(doc.get("privateKey"))) privateKeyPem = keyValue(keyText(doc.get("privateKey")), baseDir, "the private key");
         if ("private_key_jwt".equals(method) && (privateKeyPem == null || privateKeyPem.isEmpty())) {
             throw new OidcError("config", "private_key_jwt needs privateKey");
         }
         String dpopKey = null;
-        if (truthy(doc.get("dpopKey"))) dpopKey = keyValue(String.valueOf(doc.get("dpopKey")), baseDir, "the DPoP key");
+        if (truthy(doc.get("dpopKey"))) dpopKey = keyValue(keyText(doc.get("dpopKey")), baseDir, "the DPoP key");
+        List<Map<String, Object>> decryptionKeys = decryptionKeys(doc.get("decryptionKeys"), baseDir);
         String tlsCa = readTrust(doc.get("tlsCa"), baseDir);
         Object postRaw = doc.containsKey("postLogoutRedirectUri") ? doc.get("postLogoutRedirectUri") : doc.get("post_logout_redirect_uri");
         String postLogout = text(postRaw).trim();
@@ -126,7 +127,8 @@ public final class Config {
         out.put("clientId", clientId);
         if (clientSecret != null && !clientSecret.isEmpty()) out.put("clientSecret", clientSecret);
         if (privateKeyPem != null && !privateKeyPem.isEmpty()) out.put("privateKeyPem", privateKeyPem);
-        out.put("privateKeyAlg", truthy(doc.get("privateKeyAlg")) ? doc.get("privateKeyAlg") : "RS256");
+        if (truthy(doc.get("privateKeyAlg"))) out.put("privateKeyAlg", doc.get("privateKeyAlg"));
+        if (truthy(doc.get("privateKeyKid"))) out.put("privateKeyKid", String.valueOf(doc.get("privateKeyKid")));
         out.put("tokenEndpointAuthMethod", method);
         out.put("redirectUri", checkRedirect(redirectUri, "redirectUri"));
         if (!postLogout.isEmpty()) out.put("postLogoutRedirectUri", checkRedirect(postLogout, "postLogoutRedirectUri"));
@@ -139,6 +141,9 @@ public final class Config {
         out.put("par", par);
         out.put("dpop", dpop);
         if (dpopKey != null && !dpopKey.isEmpty()) out.put("dpopKey", dpopKey);
+        if (truthy(doc.get("dpopAlg"))) out.put("dpopAlg", String.valueOf(doc.get("dpopAlg")));
+        if (decryptionKeys != null) out.put("decryptionKeys", decryptionKeys);
+        out.put("allowCbcJwe", flag(doc.get("allowCbcJwe"), "allowCbcJwe", false));
         out.put("clockToleranceSec", seconds(doc.get("clockToleranceSec"), "clockToleranceSec", 30));
         out.put("maxIdTokenAgeSec", seconds(doc.get("maxIdTokenAgeSec"), "maxIdTokenAgeSec", 600));
         out.put("allowInsecure", allowInsecure);
@@ -174,11 +179,18 @@ public final class Config {
         if (acr == null) out.remove("acrValues");
         else out.put("acrValues", acr);
         if (truthy(given.get("dpopKey"))) {
-            String raw = String.valueOf(given.get("dpopKey"));
-            out.put("dpopKey", raw.contains("-----BEGIN") ? raw : keyValue(raw, Path.of("").toAbsolutePath().toString(), "the DPoP key"));
+            String raw = keyText(given.get("dpopKey"));
+            out.put("dpopKey", raw.contains("-----BEGIN") || raw.startsWith("{") ? raw : keyValue(raw, Path.of("").toAbsolutePath().toString(), "the DPoP key"));
         } else {
             out.remove("dpopKey");
         }
+        if (given.get("privateKeyPem") instanceof Map<?, ?>) out.put("privateKeyPem", keyText(given.get("privateKeyPem")));
+        if (given.containsKey("decryptionKeys")) {
+            List<Map<String, Object>> keys = decryptionKeys(given.get("decryptionKeys"), Path.of("").toAbsolutePath().toString());
+            if (keys == null) out.remove("decryptionKeys");
+            else out.put("decryptionKeys", keys);
+        }
+        out.put("allowCbcJwe", flag(given.get("allowCbcJwe"), "allowCbcJwe", false));
         String redirect = given.get("redirectUri") == null ? "" : String.valueOf(given.get("redirectUri")).trim();
         if (redirect.isEmpty()) throw new OidcError("config", "redirectUri is required");
         out.put("redirectUri", checkRedirect(redirect, "redirectUri"));
@@ -282,7 +294,47 @@ public final class Config {
         return raw;
     }
 
+    /** A key given as a JSON object (a JWK) becomes its JSON text; anything else its string. */
+    private static String keyText(Object raw) {
+        if (raw instanceof Map<?, ?> map) return Jsons.write(map);
+        return String.valueOf(raw).strip();
+    }
+
+    /**
+     * {@code decryptionKeys}: the client's private JWE decryption keys, as a JWK Set
+     * ({@code {"keys":[...]}}), a list of JWKs, or a path ({@code file:}, {@code env:} or
+     * a plain path relative to the configuration file) to a JSON file holding either.
+     * Each key is checked by {@link Jwe#checkKey}.
+     */
+    static List<Map<String, Object>> decryptionKeys(Object raw, String baseDir) {
+        if (raw == null) return null;
+        Object value = raw;
+        if (raw instanceof String text) {
+            String trimmed = text.strip();
+            if (trimmed.isEmpty()) return null;
+            String json = trimmed.startsWith("{") || trimmed.startsWith("[") ? trimmed
+                    : trimmed.startsWith("env:") || trimmed.startsWith("file:") ? secretValue(trimmed, baseDir, "the decryption keys")
+                    : readPath(trimmed, baseDir, "the decryption keys");
+            try {
+                value = Jsons.read(json);
+            } catch (Exception err) {
+                Caught.error(err);
+                throw new OidcError("config", "decryptionKeys is not JSON: " + err.getMessage(), err);
+            }
+        }
+        if (value instanceof Map<?, ?> set && set.get("keys") instanceof List<?> keys) value = keys;
+        if (!(value instanceof List<?> list)) throw new OidcError("config", "decryptionKeys must be a JWK Set, a list of JWKs, or a path to one");
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : list) {
+            Map<String, Object> key = Jsons.map(item);
+            Jwe.checkKey(key);
+            out.add(java.util.Collections.unmodifiableMap(new LinkedHashMap<>(key)));
+        }
+        return List.copyOf(out);
+    }
+
     private static String keyValue(String raw, String baseDir, String what) {
+        if (raw.startsWith("{")) return raw;
         if (raw.startsWith("env:") || raw.startsWith("file:") || raw.contains("-----BEGIN")) return secretValue(raw, baseDir, what);
         return readPath(raw, baseDir, what);
     }

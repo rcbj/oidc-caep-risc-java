@@ -8,7 +8,6 @@ import com.iyasec.pep.Pep;
 import com.iyasec.pep.PepConfig;
 import com.iyasec.pep.PepException;
 import com.iyasec.pep.Subject;
-import com.iyasec.pep.key.SigningKey;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -57,7 +56,13 @@ public final class PepWiring {
         }
         String thumb = pep.keyThumbprint();
         if (config.get("privateKeyPem") instanceof String pem && !pem.isEmpty()) {
-            String own = SigningKey.pemThumbprint(pem);
+            String own;
+            try {
+                own = ClientKey.parse(pem).thumbprint();
+            } catch (OidcError err) {
+                Caught.warn(err);
+                own = null;
+            }
             if (thumb != null && thumb.equals(own)) {
                 throw new OidcError("config", "pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own");
             }
