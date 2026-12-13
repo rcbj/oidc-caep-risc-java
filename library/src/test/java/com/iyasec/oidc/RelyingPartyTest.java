@@ -698,15 +698,9 @@ class RelyingPartyTest {
     @Test
     void decryptionKeysAreChecked() {
         Map<String, Object> small = new LinkedHashMap<>(Jwe.generateKey("RSA-OAEP-256"));
-        java.security.KeyPairGenerator generator;
-        try {
-            generator = java.security.KeyPairGenerator.getInstance("RSA");
-        } catch (Exception err) {
-            throw new IllegalStateException(err);
-        }
-        generator.initialize(1024);
-        RSAPublicKey weak = (RSAPublicKey) generator.generateKeyPair().getPublic();
-        small.put("n", Codec.b64UrlEncode(fixedLength(weak.getModulus())));
+        // Only the modulus length is checked: an odd 1024-bit number stands for a weak key.
+        java.math.BigInteger weak = new java.math.BigInteger(1024, new java.security.SecureRandom()).setBit(1023).setBit(0);
+        small.put("n", Codec.b64UrlEncode(fixedLength(weak)));
         assertMessage("1024 bits; at least 2048", () -> RelyingParty.create(with(config(), "decryptionKeys", List.of(small))));
         Map<String, Object> signing = new LinkedHashMap<>(Jwe.generateKey("ML-KEM-512"));
         signing.put("use", "sig");

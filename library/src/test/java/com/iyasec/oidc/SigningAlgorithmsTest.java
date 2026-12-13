@@ -192,9 +192,8 @@ class SigningAlgorithmsTest {
 
     @Test
     void refusesShortRsaAndKeyAgreementKeys() throws Exception {
-        KeyPairGenerator rsa = KeyPairGenerator.getInstance("RSA");
-        rsa.initialize(1024);
-        OidcError small = assertThrows(OidcError.class, () -> ClientKey.fromPem(pem("PRIVATE KEY", rsa.generateKeyPair().getPrivate().getEncoded())));
+        byte[] weak = weakRsaPkcs8();
+        OidcError small = assertThrows(OidcError.class, () -> ClientKey.fromPem(pem("PRIVATE KEY", weak)));
         assertTrue(small.getMessage().contains("1024 bits; at least 2048"), small.getMessage());
         for (String curve : List.of("X25519", "X448")) {
             byte[] der = KeyPairGenerator.getInstance(curve).generateKeyPair().getPrivate().getEncoded();
@@ -233,6 +232,13 @@ class SigningAlgorithmsTest {
         assertTrue(err.getMessage().contains("rcbj/iya-sts#2708"), err.getMessage());
         // A client assertion takes Ed448.
         assertTrue(verifies(assertion(ed448, "EdDSA"), ed448.publicJwk()));
+    }
+
+    /** A 1024-bit RSA key, made only to show that it is refused. */
+    static byte[] weakRsaPkcs8() throws Exception {
+        org.bouncycastle.crypto.generators.RSAKeyPairGenerator generator = new org.bouncycastle.crypto.generators.RSAKeyPairGenerator();
+        generator.init(new org.bouncycastle.crypto.params.RSAKeyGenerationParameters(java.math.BigInteger.valueOf(65537), new SecureRandom(), 1024, 80));
+        return org.bouncycastle.crypto.util.PrivateKeyInfoFactory.createPrivateKeyInfo(generator.generateKeyPair().getPrivate()).getEncoded();
     }
 
     private static byte[] ecPkcs8(org.bouncycastle.asn1.ASN1ObjectIdentifier oid) throws Exception {

@@ -24,7 +24,6 @@ import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -351,9 +350,18 @@ public final class Jwe {
         mac.update(Hpke.i2osp(aad.length * 8L, 8));
         byte[] expected = Arrays.copyOf(mac.doFinal(), half);
         if (!MessageDigest.isEqual(expected, tag)) throw new IllegalArgumentException("CBC-HMAC tag");
-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(Arrays.copyOfRange(cek, half, cek.length), "AES"), new IvParameterSpec(iv));
-        return cipher.doFinal(ciphertext);
+        // The tag is checked before any decryption, so the padding check below is no oracle.
+        if (ciphertext.length == 0 || ciphertext.length % 16 != 0) throw new IllegalArgumentException("CBC length");
+        org.bouncycastle.crypto.BlockCipher cbc = org.bouncycastle.crypto.modes.CBCBlockCipher.newInstance(org.bouncycastle.crypto.engines.AESEngine.newInstance());
+        cbc.init(false, new org.bouncycastle.crypto.params.ParametersWithIV(new org.bouncycastle.crypto.params.KeyParameter(Arrays.copyOfRange(cek, half, cek.length)), iv));
+        byte[] padded = new byte[ciphertext.length];
+        for (int offset = 0; offset < ciphertext.length; offset += 16) cbc.processBlock(ciphertext, offset, padded, offset);
+        int pad = padded[padded.length - 1] & 0xff;
+        if (pad < 1 || pad > 16) throw new IllegalArgumentException("CBC padding");
+        for (int i = padded.length - pad; i < padded.length; i++) {
+            if ((padded[i] & 0xff) != pad) throw new IllegalArgumentException("CBC padding");
+        }
+        return Arrays.copyOf(padded, padded.length - pad);
     }
 
     static int cekLength(String enc) {
