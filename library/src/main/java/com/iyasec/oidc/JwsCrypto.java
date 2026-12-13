@@ -115,23 +115,28 @@ public final class JwsCrypto {
         throw new OidcError("signature", "the key type " + jwk.get("kty") + " cannot be read");
     }
 
+    /**
+     * Reads a PKCS#8 PEM private key for {@code alg} as a JDK key. The key is checked
+     * by {@link ClientKey}: RSA of at least 2048 bits, an EC curve named by its OID and
+     * matching the algorithm (secp256k1 is ES256K, never ES256), Ed25519 or Ed448 for
+     * EdDSA, X25519/X448 refused. The library itself signs with {@link ClientKey}.
+     *
+     * @param pem the PEM
+     * @param alg the algorithm the key must fit
+     * @return the JDK key
+     */
     public static PrivateKey loadPrivateKey(String pem, String alg) {
-        String[] spec = ALGS.get(alg);
-        PrivateKey key;
+        ClientKey checked = ClientKey.fromPem(pem);
+        if (!checked.algorithms().contains(alg)) {
+            throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg + " (" + checked.describe() + ")");
+        }
         try {
             String body = pem.replace("-----BEGIN PRIVATE KEY-----", "").replace("-----END PRIVATE KEY-----", "").replaceAll("\\s", "");
-            key = readPkcs8(Base64.getDecoder().decode(body));
+            return readPkcs8(Base64.getDecoder().decode(body));
         } catch (Exception err) {
             Caught.error(err);
             throw new OidcError("config", "the private key could not be read as " + alg + ": " + err, err);
         }
-        if (spec == null) throw new OidcError("config", "the private key could not be read as " + alg + ": unsupported algorithm");
-        boolean ok = false;
-        if ("RSA".equals(spec[0]) && key instanceof RSAPrivateKey) ok = true;
-        else if ("EC".equals(spec[0]) && key instanceof ECPrivateKey ec) ok = alg.equals(ecAlg(ec));
-        else if ("OKP".equals(spec[0]) && key instanceof EdECPrivateKey) ok = true;
-        if (!ok) throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
-        return key;
     }
 
     public static String signCompact(Map<String, Object> header, Map<String, Object> payload, PrivateKey key, String alg) {
@@ -252,7 +257,7 @@ public final class JwsCrypto {
     private static PrivateKey readPkcs8(byte[] der) throws GeneralSecurityException {
         PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
         GeneralSecurityException last = null;
-        for (String algorithm : new String[] {"RSA", "EC", "Ed25519"}) {
+        for (String algorithm : new String[] {"RSA", "EC", "Ed25519", "Ed448"}) {
             try {
                 return KeyFactory.getInstance(algorithm).generatePrivate(spec);
             } catch (GeneralSecurityException err) {
@@ -261,14 +266,6 @@ public final class JwsCrypto {
             }
         }
         throw last;
-    }
-
-    private static String ecAlg(ECPrivateKey key) {
-        int field = key.getParams().getCurve().getField().getFieldSize();
-        if (field == 256) return "ES256";
-        if (field == 384) return "ES384";
-        if (field == 521) return "ES512";
-        return "";
     }
 
     private static int ecSize(ECPrivateKey key) {

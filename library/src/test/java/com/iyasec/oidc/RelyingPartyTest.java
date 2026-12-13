@@ -436,7 +436,8 @@ class RelyingPartyTest {
 
         KeyPairGenerator p384 = KeyPairGenerator.getInstance("EC");
         p384.initialize(new java.security.spec.ECGenParameterSpec("secp384r1"));
-        assertMessage("P-256", () -> Dpop.fromPem(pemOf("PRIVATE KEY", p384.generateKeyPair().getPrivate().getEncoded())));
+        // Every algorithm is offered now: a P-384 key signs ES384 (issue #79).
+        assertEquals("ES384", Dpop.fromPem(pemOf("PRIVATE KEY", p384.generateKeyPair().getPrivate().getEncoded())).alg());
     }
 
     // Point 2: acr.
@@ -661,6 +662,101 @@ class RelyingPartyTest {
         return "-----BEGIN " + label + "-----\n" + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8)).encodeToString(der) + "\n-----END " + label + "-----\n";
     }
 
+    // Issue #79: encrypted ID Tokens and UserInfo, and the signing algorithm choices.
+
+    @Test
+    void decryptsAnEncryptedIdTokenAndUserinfo() throws Exception {
+        for (String alg : List.of("RSA-OAEP-256", "ML-KEM-768")) {
+            Map<String, Object> key = Jwe.generateKey(alg);
+            RelyingParty rp = RelyingParty.create(with(config(), "decryptionKeys", Map.of("keys", List.of(key))));
+            Map<String, Object> published = Jsons.map(Jsons.list(rp.encryptionJwks().get("keys")).get(0));
+            assertFalse(published.containsKey("d") || published.containsKey("priv"), "the registered key is public");
+            assertEquals("enc", published.get("use"));
+            stub.encryptTo = published;
+            stub.userinfoJwt = true;
+            Signed signed = signIn(rp);
+            assertEquals("user-1", signed.login.subject, alg);
+            assertEquals(3, signed.login.idToken.split("\\.").length, "the kept ID token is the inner JWS");
+            assertEquals("user-1", rp.userinfo(signed.login.accessToken, signed.login.subject).get("sub"));
+            stub.reset();
+        }
+    }
+
+    @Test
+    void anEncryptedTokenIsRefusedWithoutKeysOrWithAnUnsignedInnerToken() throws Exception {
+        Map<String, Object> key = Jwe.generateKey("RSA-OAEP-256");
+        stub.encryptTo = Jwe.publicJwk(key);
+        assertMessage("no decryptionKeys", () -> signIn(RelyingParty.create(config())));
+        stub.encryptTo = Jwe.publicJwk(key);
+        stub.unsignedInner = true;
+        RelyingParty rp = RelyingParty.create(with(config(), "decryptionKeys", List.of(key)));
+        assertMessage("unsigned token is refused", () -> signIn(rp));
+        stub.encryptTo = Jwe.publicJwk(Jwe.generateKey("RSA-OAEP-256"));
+        assertMessage("^" + Pattern.quote(Jwe.FAILED) + "$", () -> signIn(rp));
+    }
+
+    @Test
+    void decryptionKeysAreChecked() {
+        Map<String, Object> small = new LinkedHashMap<>(Jwe.generateKey("RSA-OAEP-256"));
+        // Only the modulus length is checked: an odd 1024-bit number stands for a weak key.
+        java.math.BigInteger weak = new java.math.BigInteger(1024, new java.security.SecureRandom()).setBit(1023).setBit(0);
+        small.put("n", Codec.b64UrlEncode(fixedLength(weak)));
+        assertMessage("1024 bits; at least 2048", () -> RelyingParty.create(with(config(), "decryptionKeys", List.of(small))));
+        Map<String, Object> signing = new LinkedHashMap<>(Jwe.generateKey("ML-KEM-512"));
+        signing.put("use", "sig");
+        assertMessage("fits no accepted JWE alg", () -> RelyingParty.create(with(config(), "decryptionKeys", List.of(signing))));
+    }
+
+    @Test
+    void clientAssertionAlgorithmFollowsTheKeyAndTheProvider() throws Exception {
+        ClientKey ec = ClientKey.generate("ES384");
+        Map<String, Object> jwt = with(with(config(), "tokenEndpointAuthMethod", "private_key_jwt"), "privateKeyPem", ec.privateJwk());
+        jwt.remove("clientSecret");
+        jwt.remove("privateKeyAlg");
+        stub.assertionAlgs = List.of("RS256", "ES384");
+        RelyingParty.create(jwt);
+        assertMessage("privateKeyAlg ES256 does not fit the key", () -> RelyingParty.create(with(jwt, "privateKeyAlg", "ES256")));
+        stub.assertionAlgs = List.of("RS256", "ML-DSA-65");
+        assertMessage("accepts none of the algorithms", () -> RelyingParty.create(jwt));
+        ClientKey ml = ClientKey.generate("ML-DSA-65");
+        stub.assertionAlgs = List.of("RS256", "ML-DSA-65");
+        RelyingParty.create(with(jwt, "privateKeyPem", Jsons.write(ml.privateJwk())));
+        Map<String, Object> rsa = with(with(jwt, "privateKeyPem", clientPem), "privateKeyAlg", "PS256");
+        assertMessage("privateKeyAlg PS256 is not in the provider's list", () -> RelyingParty.create(rsa));
+        stub.assertionAlgs = List.of("PS256");
+        RelyingParty pss = RelyingParty.create(rsa);
+        assertNotNull(pss);
+    }
+
+    @Test
+    void dpopSignsWithTheConfiguredKeyAndRefusesEd448() throws Exception {
+        stub.dpopAlgs = List.of("ES256", "ML-DSA-44", "EdDSA");
+        RelyingParty pq = RelyingParty.create(with(config(), "dpopAlg", "ML-DSA-44"));
+        assertEquals("ML-DSA-44", pq.dpop().alg());
+        ClientKey ed448 = ClientKey.fromJwk(edJwk("Ed448"));
+        assertMessage("iya-sts#2708", () -> RelyingParty.create(with(config(), "dpopKey", Jsons.write(ed448.privateJwk()))));
+        assertMessage("iya-sts#2708", () -> Dpop.of(ed448, "EdDSA"));
+        stub.dpopAlgs = List.of("ES256");
+        assertMessage("does not accept ML-DSA-44 proofs", () -> RelyingParty.create(with(with(config(), "dpop", "always"), "dpopAlg", "ML-DSA-44")));
+        assertNull(RelyingParty.create(with(config(), "dpopKey", Jsons.write(ClientKey.generate("ML-DSA-44").privateJwk()))).dpop(),
+                "auto mode drops DPoP when the provider takes none of the key's algorithms");
+    }
+
+    static Map<String, Object> edJwk(String crv) {
+        byte[] d = new byte["Ed448".equals(crv) ? 57 : 32];
+        new java.security.SecureRandom().nextBytes(d);
+        Map<String, Object> jwk = new LinkedHashMap<>();
+        jwk.put("kty", "OKP");
+        jwk.put("crv", crv);
+        jwk.put("d", Codec.b64UrlEncode(d));
+        return jwk;
+    }
+
+    static byte[] fixedLength(java.math.BigInteger value) {
+        byte[] raw = value.toByteArray();
+        return raw[0] == 0 ? java.util.Arrays.copyOfRange(raw, 1, raw.length) : raw;
+    }
+
     static Map<String, Object> config() {
         Map<String, Object> doc = new LinkedHashMap<>();
         doc.put("metadataUrl", stub.url + "/.well-known/openid-configuration");
@@ -760,6 +856,18 @@ class RelyingPartyTest {
                     return;
                 }
                 Map<String, Object> claims = stub.access.get(token);
+                if (claims != null && stub.userinfoJwt) {
+                    Map<String, Object> userinfo = new LinkedHashMap<>(claims);
+                    userinfo.remove("at_hash");
+                    String jwt = idToken(userinfo, false);
+                    if (stub.encryptTo != null) jwt = TestJwe.encrypt(stub.encryptTo, jwt);
+                    byte[] jwtBytes = jwt.getBytes(StandardCharsets.US_ASCII);
+                    exchange.getResponseHeaders().set("content-type", "application/jwt");
+                    exchange.sendResponseHeaders(200, jwtBytes.length);
+                    exchange.getResponseBody().write(jwtBytes);
+                    exchange.close();
+                    return;
+                }
                 json(exchange, claims == null ? 401 : 200, claims == null ? Map.of("error", "invalid_token") : claims);
                 return;
             }
@@ -913,6 +1021,7 @@ class RelyingPartyTest {
         if (stub.par) doc.put("pushed_authorization_request_endpoint", stub.url + "/par");
         if (stub.requirePar) doc.put("require_pushed_authorization_requests", true);
         if (stub.dpopAlgs != null) doc.put("dpop_signing_alg_values_supported", stub.dpopAlgs);
+        if (stub.assertionAlgs != null) doc.put("token_endpoint_auth_signing_alg_values_supported", stub.assertionAlgs);
         return doc;
     }
 
@@ -934,6 +1043,12 @@ class RelyingPartyTest {
         payload.put("sid", row.get("sid"));
         if (!stub.noAtHash) payload.put("at_hash", stub.badAtHash ? "aaaa" : IdToken.hashClaim(access, stub.idAlg));
         String token = idToken(payload, stub.corrupt);
+        if (stub.encryptTo != null) {
+            String inner = stub.unsignedInner
+                    ? Codec.b64UrlEncode("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "." + token.split("\\.")[1] + "."
+                    : token;
+            token = TestJwe.encrypt(stub.encryptTo, inner);
+        }
         stub.refresh.put(refresh, row);
         stub.access.put(access, payload);
         stub.aud = CLIENT;
@@ -1147,6 +1262,13 @@ class RelyingPartyTest {
         volatile List<String> advertisedAlgs = List.of("RS256");
         volatile boolean requirePar;
         volatile List<String> dpopAlgs;
+        volatile List<String> assertionAlgs;
+        /** When set, ID tokens and UserInfo JWTs are encrypted to this public JWK. */
+        volatile Map<String, Object> encryptTo;
+        /** When set, the encrypted ID token holds an unsigned JWT. */
+        volatile boolean unsignedInner;
+        /** When set, UserInfo answers a signed JWT (encrypted when encryptTo is set). */
+        volatile boolean userinfoJwt;
         volatile String asNonce;
         volatile String rsNonce;
         volatile String forceTokenType;
@@ -1178,6 +1300,10 @@ class RelyingPartyTest {
             advertisedAlgs = List.of("RS256");
             requirePar = false;
             dpopAlgs = null;
+            assertionAlgs = null;
+            encryptTo = null;
+            unsignedInner = false;
+            userinfoJwt = false;
             asNonce = null;
             rsNonce = null;
             forceTokenType = null;
