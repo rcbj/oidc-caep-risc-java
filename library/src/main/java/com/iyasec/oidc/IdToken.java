@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
+import org.bouncycastle.crypto.digests.SHAKEDigest;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -20,14 +21,46 @@ public final class IdToken {
 
     private IdToken() {}
 
+    /**
+     * The hash for at_hash, c_hash and s_hash, by algorithm: iya-sts's table, since no
+     * standard defines it for the post-quantum and composite algorithms. Never derived from
+     * the digits in the name (ML-DSA-65 is SHA-384, ML-DSA-87 SHA-512).
+     */
+    private static final Map<String, String> CLAIM_HASH = Map.ofEntries(
+            Map.entry("RS256", "SHA-256"), Map.entry("PS256", "SHA-256"), Map.entry("ES256", "SHA-256"),
+            Map.entry("HS256", "SHA-256"), Map.entry("ES256K", "SHA-256"),
+            Map.entry("RS384", "SHA-384"), Map.entry("PS384", "SHA-384"), Map.entry("ES384", "SHA-384"),
+            Map.entry("HS384", "SHA-384"),
+            Map.entry("RS512", "SHA-512"), Map.entry("PS512", "SHA-512"), Map.entry("ES512", "SHA-512"),
+            Map.entry("HS512", "SHA-512"),
+            // EdDSA is SHA-512 on Ed25519 and Ed448 alike (iya-sts does not switch on the curve).
+            Map.entry("EdDSA", "SHA-512"), Map.entry("Ed25519", "SHA-512"),
+            Map.entry("ML-DSA-44", "SHA-256"), Map.entry("ML-DSA-65", "SHA-384"), Map.entry("ML-DSA-87", "SHA-512"),
+            Map.entry("SLH-DSA-SHA2-128s", "SHA-256"), Map.entry("SLH-DSA-SHAKE-128s", "SHA-256"),
+            Map.entry("ML-DSA-44-ES256", "SHA-256"), Map.entry("ML-DSA-65-ES256", "SHA-256"),
+            Map.entry("ML-DSA-65-ES384", "SHA-384"), Map.entry("ML-DSA-87-ES384", "SHA-384"),
+            Map.entry("ML-DSA-44-Ed25519", "SHA-512"), Map.entry("ML-DSA-65-Ed25519", "SHA-512"),
+            Map.entry("ML-DSA-87-Ed448", "SHAKE256-114"));
+
+    /** @return the hash at_hash and c_hash use for this algorithm (SHA-256 for one not listed) */
+    public static String claimHash(String alg) {
+        return alg == null ? "SHA-256" : CLAIM_HASH.getOrDefault(alg, "SHA-256");
+    }
+
+    /** base64url of the left half of H(ASCII value), H from {@link #claimHash(String)}. */
     public static String hashClaim(String value, String alg) {
-        String name;
-        if ("EdDSA".equals(alg) || "Ed25519".equals(alg)) name = "SHA-512";
-        else if (alg != null && alg.contains("384")) name = "SHA-384";
-        else if (alg != null && alg.contains("512")) name = "SHA-512";
-        else name = "SHA-256";
+        String name = claimHash(alg);
         try {
-            byte[] digest = MessageDigest.getInstance(name).digest(value.getBytes(StandardCharsets.UTF_8));
+            byte[] input = value.getBytes(StandardCharsets.UTF_8);
+            byte[] digest;
+            if ("SHAKE256-114".equals(name)) {
+                SHAKEDigest shake = new SHAKEDigest(256);
+                shake.update(input, 0, input.length);
+                digest = new byte[114];
+                shake.doFinal(digest, 0, digest.length);
+            } else {
+                digest = MessageDigest.getInstance(name).digest(input);
+            }
             return Codec.b64UrlEncode(Arrays.copyOf(digest, digest.length / 2));
         } catch (Exception err) {
             Caught.error(err);
@@ -163,19 +196,22 @@ public final class IdToken {
             Caught.error(err);
             throw new OidcError("signature", "the ID token is not a compact JWS: " + err, err);
         }
-        if (alg.startsWith("HS")) return JwsCrypto.verifyHmac(secret.getBytes(StandardCharsets.UTF_8), alg, input, signature);
+        if (alg.startsWith("HS")) {
+            // RFC 7518 section 3.2: the key is at least the hash's size, checked before any MAC is computed.
+            byte[] key = secret.getBytes(StandardCharsets.UTF_8);
+            int size = JwsCrypto.hmacMinimumKeyOctets(alg);
+            if (key.length < size) {
+                throw new OidcError("signature", "the ID token was refused: the client secret is " + key.length
+                        + " octets; " + alg + " needs at least " + size + " (RFC 7518 section 3.2)");
+            }
+            return JwsCrypto.verifyHmac(key, alg, input, signature);
+        }
         Map<String, Object> header = part(token, 0);
         String kid = header.get("kid") instanceof String text ? text : null;
         List<Map<String, Object>> keys = candidates(jwks, alg, kid);
         if (keys.isEmpty()) throw new OidcError("signature", "signature verification failed: no applicable key");
         for (Map<String, Object> jwk : keys) {
-            PublicKey key;
-            try {
-                key = JwsCrypto.publicKey(jwk);
-            } catch (OidcError err) {
-                continue;
-            }
-            if (JwsCrypto.verify(key, alg, input, signature)) return true;
+            if (JwsAlgorithms.verify(jwk, alg, input, signature)) return true;
         }
         return false;
     }
@@ -186,7 +222,7 @@ public final class IdToken {
         if (spec == null || jwks == null) return found;
         for (Map<String, Object> jwk : jwks) {
             if (kid != null && !kid.equals(jwk.get("kid"))) continue;
-            if (!spec[0].equals(jwk.get("kty"))) continue;
+            if (!JwsAlgorithms.keyFits(jwk, alg)) continue;
             if (jwk.get("use") != null && !"sig".equals(jwk.get("use"))) continue;
             if (jwk.get("alg") != null && !alg.equals(jwk.get("alg"))) continue;
             found.add(jwk);

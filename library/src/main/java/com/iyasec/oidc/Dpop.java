@@ -2,23 +2,8 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
-import java.io.ByteArrayOutputStream;
-import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyFactory;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.PrivateKey;
-import java.security.PublicKey;
-import java.security.interfaces.ECPrivateKey;
-import java.security.interfaces.ECPublicKey;
-import java.security.spec.ECFieldFp;
-import java.security.spec.ECGenParameterSpec;
-import java.security.spec.ECParameterSpec;
-import java.security.spec.ECPoint;
-import java.security.spec.ECPublicKeySpec;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -26,88 +11,98 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * DPoP (RFC 9449): one ES256 (P-256) key pair and the proofs it signs.
+ * DPoP (RFC 9449): one key pair and the proofs it signs.
  *
- * <p>The key is generated when the relying party is created and is held in
- * memory only, unless the configuration names a PEM private key
- * ({@code dpopKey}). The latest {@code DPoP-Nonce} each server gave is
- * remembered per origin and sent on the next proof to that origin.
+ * <p>The key is generated when the relying party is created (ES256 on P-256 unless
+ * {@code dpopAlg} names another algorithm) and is held in memory only, unless the
+ * configuration names a private key ({@code dpopKey}: PKCS#8 or SEC 1 PEM, or a
+ * private JWK). Every algorithm {@link ClientKey} signs is offered: RS/PS/ES
+ * 256-512, ES256K, EdDSA on Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2-128s,
+ * SLH-DSA-SHAKE-128s and the seven composites. EdDSA on Ed448 is refused until
+ * iya-sts accepts it (rcbj/iya-sts#2708). The latest {@code DPoP-Nonce} each
+ * server gave is remembered per origin and sent on the next proof to that origin.
  */
 public final class Dpop {
-    /** The one proof algorithm this library signs with. */
+    /** The default proof algorithm: a generated key is P-256 and signs ES256. */
     public static final String ALG = "ES256";
 
-    private static final BigInteger P256_ORDER = new BigInteger(
-            "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16);
-    private static final byte[] P256_ALGORITHM = hexBytes(
-            "301306072a8648ce3d020106082a8648ce3d030107");
-
-    private final PrivateKey key;
+    private final ClientKey key;
+    private final String alg;
     private final Map<String, Object> jwk;
     private final String thumbprint;
     private final Map<String, String> nonces = new ConcurrentHashMap<>();
 
-    private Dpop(PrivateKey key, ECPublicKey publicKey) {
+    private Dpop(ClientKey key, String alg) {
+        if ("EdDSA".equals(alg) && "Ed448".equals(key.curve())) {
+            throw new OidcError("config", "a DPoP proof with an Ed448 key is refused by iya-sts until rcbj/iya-sts#2708 is fixed; use Ed25519 or another algorithm");
+        }
+        if (!key.algorithms().contains(alg)) throw new OidcError("config", "the DPoP alg " + alg + " does not fit " + key.describe());
         this.key = key;
-        int size = 32;
-        Map<String, Object> out = new LinkedHashMap<>();
-        // RFC 7638: the required members in lexicographic order.
-        out.put("crv", "P-256");
-        out.put("kty", "EC");
-        out.put("x", Codec.b64UrlEncode(fixed(publicKey.getW().getAffineX(), size)));
-        out.put("y", Codec.b64UrlEncode(fixed(publicKey.getW().getAffineY(), size)));
-        this.jwk = java.util.Collections.unmodifiableMap(out);
-        this.thumbprint = Codec.b64UrlEncode(Codec.sha256(Jsons.write(out).getBytes(StandardCharsets.UTF_8)));
+        this.alg = alg;
+        this.jwk = key.publicJwk();
+        this.thumbprint = key.thumbprint();
     }
 
     /**
-     * A new key pair, held in memory only.
+     * A new P-256 key pair, held in memory only.
      *
-     * @return a DPoP signer with a fresh P-256 key
+     * @return a DPoP signer with a fresh P-256 key (ES256)
      */
     public static Dpop generate() {
-        try {
-            KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
-            generator.initialize(new ECGenParameterSpec("secp256r1"));
-            KeyPair pair = generator.generateKeyPair();
-            return new Dpop(pair.getPrivate(), (ECPublicKey) pair.getPublic());
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new OidcError("config", "a DPoP key could not be generated: " + err, err);
-        }
+        return generate(ALG);
     }
 
     /**
-     * A signer for a P-256 private key in PEM: PKCS#8 ({@code BEGIN PRIVATE
-     * KEY}) or SEC 1 ({@code BEGIN EC PRIVATE KEY}).
+     * A new key pair for an algorithm, held in memory only.
+     *
+     * @param alg any algorithm {@link ClientKey#ALGORITHMS} lists
+     * @return a DPoP signer with a fresh key
+     */
+    public static Dpop generate(String alg) {
+        return new Dpop(ClientKey.generate(alg), alg);
+    }
+
+    /**
+     * A signer for a private key in PEM: PKCS#8 ({@code BEGIN PRIVATE KEY}) of any
+     * supported type, or SEC 1 ({@code BEGIN EC PRIVATE KEY}). The key's default
+     * algorithm is used.
      *
      * @param pem the private key
      * @return a DPoP signer with that key
      */
     public static Dpop fromPem(String pem) {
         if (pem == null || !pem.contains("-----BEGIN")) throw new OidcError("config", "dpopKey is not a PEM private key");
-        boolean sec1 = pem.contains("-----BEGIN EC PRIVATE KEY-----");
-        ECPrivateKey key;
-        try {
-            StringBuilder body = new StringBuilder();
-            for (String line : pem.split("\\r?\\n")) {
-                String trimmed = line.strip();
-                if (trimmed.isEmpty() || trimmed.startsWith("-----") || trimmed.contains(":")) continue;
-                body.append(trimmed);
-            }
-            byte[] der = Base64.getDecoder().decode(body.toString());
-            if (sec1) der = pkcs8(der);
-            PrivateKey parsed = KeyFactory.getInstance("EC").generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(der));
-            key = (ECPrivateKey) parsed;
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new OidcError("config", "dpopKey could not be read as a P-256 private key: " + err, err);
-        }
-        if (!P256_ORDER.equals(key.getParams().getOrder())) {
-            throw new OidcError("config", "dpopKey must be a P-256 key (ES256)");
-        }
-        ECPublicKey publicKey = publicOf(key);
-        return new Dpop(key, publicKey);
+        ClientKey key = ClientKey.fromPem(pem);
+        return new Dpop(key, key.algorithms().get(0));
+    }
+
+    /**
+     * A signer for a key and an algorithm chosen from it.
+     *
+     * @param key the key
+     * @param alg one of the key's algorithms
+     * @return a DPoP signer
+     */
+    public static Dpop of(ClientKey key, String alg) {
+        return new Dpop(key, alg);
+    }
+
+    /**
+     * The algorithm every proof is signed with.
+     *
+     * @return the JWS alg
+     */
+    public String alg() {
+        return alg;
+    }
+
+    /**
+     * The key the proofs are signed with.
+     *
+     * @return the key
+     */
+    public ClientKey key() {
+        return key;
     }
 
     /**
@@ -143,7 +138,7 @@ public final class Dpop {
     public String proof(String method, String url, String accessToken) {
         Map<String, Object> header = new LinkedHashMap<>();
         header.put("typ", "dpop+jwt");
-        header.put("alg", ALG);
+        header.put("alg", alg);
         header.put("jwk", jwk);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("jti", UUID.randomUUID().toString());
@@ -155,7 +150,7 @@ public final class Dpop {
         if (accessToken != null && !accessToken.isEmpty()) {
             payload.put("ath", Codec.b64UrlEncode(Codec.sha256(accessToken.getBytes(StandardCharsets.US_ASCII))));
         }
-        return JwsCrypto.signCompact(header, payload, key, ALG);
+        return key.signCompact(header, payload, alg);
     }
 
     /**
@@ -203,84 +198,5 @@ public final class Dpop {
             Caught.warn(err);
             return null;
         }
-    }
-
-    private static ECPublicKey publicOf(ECPrivateKey key) {
-        ECParameterSpec params = key.getParams();
-        BigInteger p = ((ECFieldFp) params.getCurve().getField()).getP();
-        BigInteger a = params.getCurve().getA();
-        ECPoint w = multiply(params.getGenerator(), key.getS(), p, a);
-        try {
-            PublicKey publicKey = KeyFactory.getInstance("EC").generatePublic(new ECPublicKeySpec(w, params));
-            return (ECPublicKey) publicKey;
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new OidcError("config", "dpopKey's public key could not be derived: " + err, err);
-        }
-    }
-
-    private static ECPoint multiply(ECPoint g, BigInteger k, BigInteger p, BigInteger a) {
-        ECPoint result = ECPoint.POINT_INFINITY;
-        for (int i = k.bitLength() - 1; i >= 0; i--) {
-            result = add(result, result, p, a);
-            if (k.testBit(i)) result = add(result, g, p, a);
-        }
-        return result;
-    }
-
-    private static ECPoint add(ECPoint left, ECPoint right, BigInteger p, BigInteger a) {
-        if (ECPoint.POINT_INFINITY.equals(left)) return right;
-        if (ECPoint.POINT_INFINITY.equals(right)) return left;
-        BigInteger x1 = left.getAffineX();
-        BigInteger y1 = left.getAffineY();
-        BigInteger x2 = right.getAffineX();
-        BigInteger y2 = right.getAffineY();
-        BigInteger lambda;
-        if (x1.equals(x2)) {
-            if (y1.add(y2).mod(p).signum() == 0) return ECPoint.POINT_INFINITY;
-            lambda = x1.pow(2).multiply(BigInteger.valueOf(3)).add(a)
-                    .multiply(y1.shiftLeft(1).modInverse(p)).mod(p);
-        } else {
-            lambda = y2.subtract(y1).multiply(x2.subtract(x1).modInverse(p)).mod(p);
-        }
-        BigInteger x3 = lambda.pow(2).subtract(x1).subtract(x2).mod(p);
-        BigInteger y3 = lambda.multiply(x1.subtract(x3)).subtract(y1).mod(p);
-        return new ECPoint(x3, y3);
-    }
-
-    /** Wraps a SEC 1 ECPrivateKey (P-256) in PKCS#8. */
-    private static byte[] pkcs8(byte[] sec1) {
-        ByteArrayOutputStream inner = new ByteArrayOutputStream();
-        inner.writeBytes(new byte[] {0x02, 0x01, 0x00});
-        inner.writeBytes(P256_ALGORITHM);
-        inner.write(0x04);
-        inner.writeBytes(derLength(sec1.length));
-        inner.writeBytes(sec1);
-        byte[] content = inner.toByteArray();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(0x30);
-        out.writeBytes(derLength(content.length));
-        out.writeBytes(content);
-        return out.toByteArray();
-    }
-
-    private static byte[] derLength(int length) {
-        if (length < 0x80) return new byte[] {(byte) length};
-        if (length < 0x100) return new byte[] {(byte) 0x81, (byte) length};
-        return new byte[] {(byte) 0x82, (byte) (length >> 8), (byte) length};
-    }
-
-    private static byte[] fixed(BigInteger value, int size) {
-        byte[] raw = value.toByteArray();
-        byte[] out = new byte[size];
-        int copy = Math.min(raw.length, size);
-        System.arraycopy(raw, raw.length - copy, out, size - copy, copy);
-        return out;
-    }
-
-    private static byte[] hexBytes(String hex) {
-        byte[] out = new byte[hex.length() / 2];
-        for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-        return out;
     }
 }

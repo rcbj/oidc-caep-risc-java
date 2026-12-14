@@ -33,9 +33,8 @@ import java.util.Set;
 
 /** JWS sign and verify. HMAC is used only when an ID token names it. */
 public final class JwsCrypto {
-    public static final List<String> SUPPORTED = List.of(
-            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
-            "ES256", "ES384", "ES512", "EdDSA", "Ed25519");
+    /** Every asymmetric algorithm this library verifies, in order of preference (JwsAlgorithms.ASYMMETRIC). */
+    public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
 
     private static final Map<String, String[]> ALGS = new LinkedHashMap<>();
     private static final byte[] ED25519_X509_PREFIX = new byte[] {
@@ -54,6 +53,10 @@ public final class JwsCrypto {
         put("ES512", "EC", "SHA-512", "p1363");
         put("EdDSA", "OKP", "", "eddsa");
         put("Ed25519", "OKP", "", "eddsa");
+        // Verified only (JwsAlgorithms); this library does not sign with them.
+        for (String name : JwsAlgorithms.ASYMMETRIC) {
+            if (!ALGS.containsKey(name)) put(name, JwsAlgorithms.keyType(name), "", "verify-only");
+        }
         put("HS256", "oct", "SHA-256", "hmac");
         put("HS384", "oct", "SHA-384", "hmac");
         put("HS512", "oct", "SHA-512", "hmac");
@@ -112,23 +115,28 @@ public final class JwsCrypto {
         throw new OidcError("signature", "the key type " + jwk.get("kty") + " cannot be read");
     }
 
+    /**
+     * Reads a PKCS#8 PEM private key for {@code alg} as a JDK key. The key is checked
+     * by {@link ClientKey}: RSA of at least 2048 bits, an EC curve named by its OID and
+     * matching the algorithm (secp256k1 is ES256K, never ES256), Ed25519 or Ed448 for
+     * EdDSA, X25519/X448 refused. The library itself signs with {@link ClientKey}.
+     *
+     * @param pem the PEM
+     * @param alg the algorithm the key must fit
+     * @return the JDK key
+     */
     public static PrivateKey loadPrivateKey(String pem, String alg) {
-        String[] spec = ALGS.get(alg);
-        PrivateKey key;
+        ClientKey checked = ClientKey.fromPem(pem);
+        if (!checked.algorithms().contains(alg)) {
+            throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg + " (" + checked.describe() + ")");
+        }
         try {
             String body = pem.replace("-----BEGIN PRIVATE KEY-----", "").replace("-----END PRIVATE KEY-----", "").replaceAll("\\s", "");
-            key = readPkcs8(Base64.getDecoder().decode(body));
+            return readPkcs8(Base64.getDecoder().decode(body));
         } catch (Exception err) {
             Caught.error(err);
             throw new OidcError("config", "the private key could not be read as " + alg + ": " + err, err);
         }
-        if (spec == null) throw new OidcError("config", "the private key could not be read as " + alg + ": unsupported algorithm");
-        boolean ok = false;
-        if ("RSA".equals(spec[0]) && key instanceof RSAPrivateKey) ok = true;
-        else if ("EC".equals(spec[0]) && key instanceof ECPrivateKey ec) ok = alg.equals(ecAlg(ec));
-        else if ("OKP".equals(spec[0]) && key instanceof EdECPrivateKey) ok = true;
-        if (!ok) throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
-        return key;
     }
 
     public static String signCompact(Map<String, Object> header, Map<String, Object> payload, PrivateKey key, String alg) {
@@ -173,9 +181,21 @@ public final class JwsCrypto {
         return verifyAny(key, alg, input, signature);
     }
 
+    /**
+     * The shortest key RFC 7518 section 3.2 allows for an HMAC algorithm: the hash's output size
+     * (HS256 32, HS384 48, HS512 64 octets). 0 for any other algorithm.
+     */
+    public static int hmacMinimumKeyOctets(String alg) {
+        String[] spec = ALGS.get(alg);
+        if (spec == null || !"hmac".equals(spec[2])) return 0;
+        return Integer.parseInt(spec[1].substring(4)) / 8;
+    }
+
+    /** Verifies an HMAC; false for a secret shorter than {@link #hmacMinimumKeyOctets}. */
     public static boolean verifyHmac(byte[] secret, String alg, byte[] input, byte[] signature) {
         String[] spec = ALGS.get(alg);
         if (spec == null || !"hmac".equals(spec[2]) || secret == null) return false;
+        if (secret.length < hmacMinimumKeyOctets(alg)) return false;
         try {
             return MessageDigest.isEqual(mac(spec[1], secret, input), signature);
         } catch (Exception err) {
@@ -237,7 +257,7 @@ public final class JwsCrypto {
     private static PrivateKey readPkcs8(byte[] der) throws GeneralSecurityException {
         PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
         GeneralSecurityException last = null;
-        for (String algorithm : new String[] {"RSA", "EC", "Ed25519"}) {
+        for (String algorithm : new String[] {"RSA", "EC", "Ed25519", "Ed448"}) {
             try {
                 return KeyFactory.getInstance(algorithm).generatePrivate(spec);
             } catch (GeneralSecurityException err) {
@@ -246,14 +266,6 @@ public final class JwsCrypto {
             }
         }
         throw last;
-    }
-
-    private static String ecAlg(ECPrivateKey key) {
-        int field = key.getParams().getCurve().getField().getFieldSize();
-        if (field == 256) return "ES256";
-        if (field == 384) return "ES384";
-        if (field == 521) return "ES512";
-        return "";
     }
 
     private static int ecSize(ECPrivateKey key) {
