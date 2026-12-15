@@ -146,7 +146,7 @@ class ConcurrencyDemoTest {
                 Browser browser = new Browser(origin, provider, "twice-" + round);
                 Page login = browser.get("/login");
                 assertEquals(302, login.status, login.body);
-                String txn = login.cookie("oidc_txn");
+                String txn = login.cookie("oidc_caep_risc_java_txn");
                 String first = browser.authorize(login.header("location"));
                 String second = browser.authorize(login.header("location"));
                 int tokensBefore = provider.tokenRequests.get();
@@ -156,7 +156,7 @@ class ConcurrencyDemoTest {
                 List<String> sessions = new ArrayList<>();
                 int refused = 0;
                 for (Page page : done) {
-                    if (page.status == 303 && !page.cookie("oidc_session").isEmpty()) sessions.add(page.cookie("oidc_session"));
+                    if (page.status == 303 && !page.cookie("oidc_caep_risc_java_sid").isEmpty()) sessions.add(page.cookie("oidc_caep_risc_java_sid"));
                     else if (page.status == 400) refused++;
                 }
                 assertEquals(1, sessions.size(), "round " + round + ": one browser, one session (" + done.get(0).status + ", " + done.get(1).status + ")");
@@ -232,10 +232,10 @@ class ConcurrencyDemoTest {
         String signIn() throws Exception {
             Page login = get("/login");
             assertEquals(302, login.status, login.body);
-            String txn = login.cookie("oidc_txn");
+            String txn = login.cookie("oidc_caep_risc_java_txn");
             Page done = callback(authorize(login.header("location")), txn);
             assertEquals(303, done.status, done.body);
-            session = done.cookie("oidc_session");
+            session = done.cookie("oidc_caep_risc_java_sid");
             assertFalse(session.isEmpty());
             return session;
         }
@@ -250,16 +250,16 @@ class ConcurrencyDemoTest {
         /** The callback, with the cookies a browser sends there: the transaction and any session. */
         Page callback(String location, String txn) throws Exception {
             URI callback = URI.create(location);
-            String cookies = "oidc_txn=" + txn + (session.isEmpty() ? "" : "; oidc_session=" + session);
+            String cookies = "oidc_caep_risc_java_txn=" + txn + (session.isEmpty() ? "" : "; oidc_caep_risc_java_sid=" + session);
             return fetch("GET", origin + callback.getRawPath() + "?" + callback.getRawQuery(), cookies);
         }
 
         Page get(String path) throws Exception {
-            return fetch("GET", origin + path, session.isEmpty() ? null : "oidc_session=" + session);
+            return fetch("GET", origin + path, session.isEmpty() ? null : "oidc_caep_risc_java_sid=" + session);
         }
 
         Page post(String path) throws Exception {
-            return fetch("POST", origin + path, session.isEmpty() ? null : "oidc_session=" + session);
+            return fetch("POST", origin + path, session.isEmpty() ? null : "oidc_caep_risc_java_sid=" + session);
         }
 
         private Page fetch(String method, String url, String cookie) throws Exception {

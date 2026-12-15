@@ -156,7 +156,7 @@ def post_order(page, label, status):
         f"{c['name']}={c['value']}" for c in page.context.cookies()
         if c["domain"].lstrip(".") == host and "/orders/42".startswith(c["path"])
     )
-    if "oidc_session=" not in jar:
+    if "oidc_caep_risc_java_sid=" not in jar:
         raise RuntimeError(f"{label}: the browser holds no demo session cookie")
     answered = page.request.post(DEMO + "/orders/42", headers={"accept": "text/html", "cookie": jar})
     body = answered.text()
