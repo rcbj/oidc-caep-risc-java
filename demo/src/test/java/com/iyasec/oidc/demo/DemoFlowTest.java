@@ -210,17 +210,17 @@ class DemoFlowTest {
             provider.signInAs(user);
             Page login = call("GET", "/login", null);
             assertEquals(302, login.status, login.body);
-            String txn = login.cookie("oidc_txn");
+            String txn = login.cookie("oidc_caep_risc_java_txn");
             assertFalse(txn.isEmpty(), "/login set the transaction cookie");
             Page back = fetch("GET", login.header("location"), null);
             assertEquals(302, back.status, back.body);
             URI callback = URI.create(back.header("location"));
             String query = callback.getRawQuery() == null ? "" : "?" + callback.getRawQuery();
-            Page done = call("GET", callback.getRawPath() + query, "oidc_txn=" + txn);
+            Page done = call("GET", callback.getRawPath() + query, "oidc_caep_risc_java_txn=" + txn);
             assertEquals(303, done.status, done.body);
-            String session = done.cookie("oidc_session");
+            String session = done.cookie("oidc_caep_risc_java_sid");
             assertFalse(session.isEmpty(), "the session cookie is set");
-            return "oidc_session=" + session;
+            return "oidc_caep_risc_java_sid=" + session;
         }
 
         void waitReady() throws Exception {

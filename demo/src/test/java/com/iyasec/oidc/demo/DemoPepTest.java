@@ -150,7 +150,7 @@ class DemoPepTest {
                 Page page = demo.call(request[0], request[1], null);
                 assertEquals(401, page.status, request[0] + " " + request[1] + ": " + page.body);
                 assertEquals("Sign in first", page.heading());
-                Page stale = demo.call(request[0], request[1], "oidc_session=not-a-session");
+                Page stale = demo.call(request[0], request[1], "oidc_caep_risc_java_sid=not-a-session");
                 assertEquals(401, stale.status, request[0] + " " + request[1] + " with an unknown session");
             }
             String cookie = demo.signIn(ALLOWED, ACR);
@@ -283,17 +283,17 @@ class DemoPepTest {
             provider.signInAs(user, acr);
             Page login = call("GET", "/login", null);
             assertEquals(302, login.status, login.body);
-            String txn = login.cookie("oidc_txn");
+            String txn = login.cookie("oidc_caep_risc_java_txn");
             assertFalse(txn.isEmpty(), "/login set the transaction cookie");
             Page back = fetch("GET", login.header("location"), null);
             assertEquals(302, back.status, "the provider sent the browser back: " + back.body);
             URI callback = URI.create(back.header("location"));
             String query = callback.getRawQuery() == null ? "" : "?" + callback.getRawQuery();
-            Page done = call("GET", callback.getRawPath() + query, "oidc_txn=" + txn);
+            Page done = call("GET", callback.getRawPath() + query, "oidc_caep_risc_java_txn=" + txn);
             assertEquals(303, done.status, "the sign-in completed: " + done.body);
-            String session = done.cookie("oidc_session");
+            String session = done.cookie("oidc_caep_risc_java_sid");
             assertFalse(session.isEmpty(), "the session cookie is set");
-            String cookie = "oidc_session=" + session;
+            String cookie = "oidc_caep_risc_java_sid=" + session;
             Page home = call("GET", "/", cookie);
             assertEquals("Signed in as " + user, home.heading(), home.body);
             assertFalse(home.body.contains("Signed in as sub-"), home.body);
