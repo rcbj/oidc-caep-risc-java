@@ -290,14 +290,14 @@ public final class Demo {
         txn.put("codeVerifier", request.codeVerifier);
         txn.put("redirectUri", request.redirectUri);
         if (request.acrValues != null) txn.put("acrValues", request.acrValues);
-        redirect(exchange, 302, request.url, List.of(cookie("oidc_txn", seal(txn), "/callback", 600)));
+        redirect(exchange, 302, request.url, List.of(cookie("oidc_caep_risc_java_txn", seal(txn), "/callback", 600)));
     }
 
     private static void callback(HttpExchange exchange) throws IOException {
         RelyingParty party = rp();
         Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
-        Map<String, Object> txn = unseal(cookies(exchange).get("oidc_txn"));
-        String clear = cookie("oidc_txn", "", "/callback", 0);
+        Map<String, Object> txn = unseal(cookies(exchange).get("oidc_caep_risc_java_txn"));
+        String clear = cookie("oidc_caep_risc_java_txn", "", "/callback", 0);
         try {
             if (txn == null) throw new OidcError("validation", "this callback is not a sign-in this browser started");
             if (!(txn.get("exp") instanceof Number exp) || exp.longValue() < System.currentTimeMillis()) {
@@ -319,10 +319,10 @@ public final class Demo {
             RelyingParty.Login login = party.complete(query, transaction, sid);
             SESSIONS.put(sid, new Session(sid, login, System.currentTimeMillis() + 8L * 3600 * 1000));
             // The browser keeps one session: the one this sign-in replaces ends.
-            String replaced = cookies(exchange).get("oidc_session");
+            String replaced = cookies(exchange).get("oidc_caep_risc_java_sid");
             if (replaced != null && !replaced.equals(sid)) endSession(replaced);
             if (receiver != null) receiver.track(MemorySessionIndex.trackedFromLogin(sid, login, null));
-            redirect(exchange, 303, "/", List.of(clear, cookie("oidc_session", sid, "/", 8 * 3600)));
+            redirect(exchange, 303, "/", List.of(clear, cookie("oidc_caep_risc_java_sid", sid, "/", 8 * 3600)));
         } catch (Exception err) {
             Caught.error(err);
             String what = err instanceof OidcError oidc ? oidc.code + ": " + oidc.getMessage() : String.valueOf(err);
@@ -354,7 +354,7 @@ public final class Demo {
     private static void logout(HttpExchange exchange) throws IOException {
         Session session = session(exchange);
         if (session != null) endSession(session.id);
-        redirect(exchange, 303, "/", List.of(cookie("oidc_session", "", "/", 0)));
+        redirect(exchange, 303, "/", List.of(cookie("oidc_caep_risc_java_sid", "", "/", 0)));
     }
 
     /** Ends a local session: its entry, its cached tokens, and the receiver's tracking of it. */
@@ -556,7 +556,7 @@ public final class Demo {
     }
 
     private static Session session(HttpExchange exchange) {
-        String sid = cookies(exchange).get("oidc_session");
+        String sid = cookies(exchange).get("oidc_caep_risc_java_sid");
         Session session = sid == null ? null : SESSIONS.get(sid);
         if (session == null) return null;
         if (session.expires <= System.currentTimeMillis()) {
