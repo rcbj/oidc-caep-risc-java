@@ -3,7 +3,7 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.10.0-eclipse-temurin-27 AS test
+FROM maven:3.10.2-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code, which is Python.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -21,7 +21,7 @@ COPY demo/oidc.json demo/oidc.json
 RUN python3 -B -m unittest discover -s scripts -p 'test_*.py'
 RUN mvn -B test
 
-FROM maven:3.10.0-eclipse-temurin-27 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
