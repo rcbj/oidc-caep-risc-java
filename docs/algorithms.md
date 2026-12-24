@@ -74,6 +74,10 @@ Signing keys (`ClientKey`): PKCS#8 PEM, SEC 1 PEM, or a private JWK. The algorit
 - The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `com.iyasec:iya-pep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`. `RelyingParty.create` refuses a PEP key that is the `private_key_jwt` key or the DPoP key.
 - **Interop:** `SigningAlgorithmsTest` signs a DPoP proof and a client assertion with every algorithm above and verifies each with the library's own verifier (and fails if an offered algorithm has no passing test). With `OUTBOUND_ARTIFACTS=<dir>` it writes them in the iya-sts harness format; iya-sts's own verifiers (`sig-interop-vectors/outbound/tools/sts-verify.mjs`, image `iya-sts:outbound-5a5d6aa`) accept all 46, in development and product mode (ES256K: development only, as above).
 
+### Request size with post-quantum DPoP
+
+A request bound with DPoP carries the access token and the proof in its headers, and post-quantum signatures make both large: about 18,200 characters when both are signed with ML-DSA-87, and about 13,500 with ML-DSA-65. This library sends such a request whole. The API or proxy that receives it must accept at least 32 KB of request headers; many stop at 8 or 16 KB by default and answer 431 (`userinfo` then throws an `OidcError` that names the status). Until yours accepts that much, `dpopAlg` can stay classical (`ES256`, the default).
+
 ## Encryption algorithms
 
 The library decrypts; it encrypts nothing. TLS is the JDK's (`javax.net.ssl`, `Http`).
