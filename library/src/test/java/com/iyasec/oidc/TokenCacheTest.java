@@ -683,18 +683,32 @@ class TokenCacheTest {
         assertEquals(List.of(cache.sessionSlot("rev")), cache.indexed(SessionCache.NS_SUBJECT, "rev-user"));
     }
 
-    /** A full sid or email list drops its oldest slot without signing it out; only the subject list signs out. */
+    /** A full email list drops its oldest slot without signing it out. */
     @Test
-    void evictionFromASidListDoesNotSignOut() {
+    void evictionFromAnEmailListDoesNotSignOut() {
         RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
         SessionCache cache = rp.sessionCache();
         int count = SessionCache.MAX_INDEXED + 1;
         for (int i = 0; i < count; i++) {
-            rp.storeSession("sid-" + i, new SessionTokens("owner-" + i, "at", "Bearer", null, null, 0, "openid"));
+            rp.storeSession("mail-" + i, new SessionTokens("owner-" + i, "at", "Bearer", null, null, 0, "openid"));
+            cache.index(SessionCache.NS_EMAIL, "shared@example.com", cache.sessionSlot("mail-" + i));
+        }
+        assertNotNull(rp.sessionTokens("mail-0"), "dropped from the email list only");
+        assertEquals(1, rp.revokeCachedSessions("owner-0", null, null), "and still reached through its subject");
+    }
+
+    /** A full sid list signs out the session it drops: a session-revoked naming only the sid must reach every session listed. */
+    @Test
+    void evictionFromASidListSignsOut() {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        SessionCache cache = rp.sessionCache();
+        int count = SessionCache.MAX_INDEXED + 1;
+        for (int i = 0; i < count; i++) {
+            rp.storeSession("sid-" + i, new SessionTokens("sid-owner-" + i, "at", "Bearer", null, null, 0, "openid"));
             cache.index(SessionCache.NS_SID, "shared-sid", cache.sessionSlot("sid-" + i));
         }
-        assertNotNull(rp.sessionTokens("sid-0"), "dropped from the sid list only");
-        assertEquals(1, rp.revokeCachedSessions("owner-0", null, null), "and still reached through its subject");
+        assertNull(rp.sessionTokens("sid-0"), "dropped from the sid list means signed out");
+        assertEquals(count - 1, rp.revokeCachedSessions(null, "shared-sid", null));
     }
 
     /** An email the provider did not verify is not listed, so a revocation by that email does not reach the session. */
@@ -745,7 +759,8 @@ class TokenCacheTest {
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
         CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
         Switchable keys = new Switchable(behind, rotated);
-        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        AtomicLong webClock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated).cacheClock(webClock::get);
         RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
         signInAs(web, "gina", "gina-1");
         SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
@@ -768,10 +783,14 @@ class TokenCacheTest {
         assertEquals(1, receiver.retriesPending());
         receiver.pollOnce();
         assertNotNull(web.sessionTokens("gina-1"), "still not applicable here");
+        // Gina signs in again after the event: the late revocation must not reach that session.
+        webClock.addAndGet(10_000);
+        signInAs(web, "gina", "gina-2");
         keys.switched = true;
         receiver.pollOnce();
         assertEquals(0, receiver.retriesPending());
         assertNull(web.sessionTokens("gina-1"), "the kept revocation removed it once the key arrived");
+        assertNotNull(web.sessionTokens("gina-2"), "a session created after the SET's iat stays");
     }
 
     /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */

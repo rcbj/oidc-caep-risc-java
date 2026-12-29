@@ -471,6 +471,18 @@ public final class RelyingParty {
      * @return how many cached sessions were removed
      */
     public int revokeCachedSessions(String subject, String sid, String email) {
+        return revokeCachedSessions(subject, sid, email, Long.MAX_VALUE);
+    }
+
+    /**
+     * As {@link #revokeCachedSessions(String, String, String)}, removing
+     * only the sessions created at or before {@code createdAtOrBefore}
+     * (epoch milliseconds): what a revocation applied after its event, such
+     * as a Shared Signals receiver's retry, uses so that a later sign-in stays.
+     *
+     * @return how many cached sessions were removed
+     */
+    public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore) {
         SessionCache cache = sessions;
         java.util.Set<String> slots = new java.util.LinkedHashSet<>();
         if (text(sid)) slots.addAll(cache.indexed(SessionCache.NS_SID, sid));
@@ -479,7 +491,7 @@ public final class RelyingParty {
         int removed = 0;
         // Each goes out of every list it is in (its sid and email lists as
         // well as the one it was found through), so dead slots do not pile up.
-        for (String slot : slots) if (cache.removeAndUnlist(slot)) removed++;
+        for (String slot : slots) if (cache.removeAndUnlist(slot, createdAtOrBefore)) removed++;
         return removed;
     }
 

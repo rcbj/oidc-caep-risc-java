@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+package com.iyasec.oidc.ssf;
+
+import com.iyasec.oidc.Caught;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+
+/**
+ * The revocations of cached sessions a receiver could not apply before the
+ * SET carrying them was refused at the redelivery limit. Each is applied
+ * again at every poll until it succeeds or is older than the cache's
+ * absolute lifetime, after which it is dropped. Bounded: the oldest goes
+ * first. In this process's memory only.
+ */
+final class RevocationRetries {
+    /**
+     * One revocation: its event type, its subject, when it was first kept,
+     * and the SET's {@code iat} in milliseconds (or when it was first kept,
+     * when the SET has none). Only sessions created at or before
+     * {@code issuedAtMs} are removed by it.
+     */
+    record Retry(String eventType, Map<String, Object> subject, long since, long issuedAtMs) {
+        String key() {
+            return eventType + "\n" + subject;
+        }
+    }
+
+    private final int max;
+    private final LongSupplier clock;
+    private final SignalsReceiver.Log log;
+    private final LinkedHashMap<String, Retry> retries = new LinkedHashMap<>();
+
+    RevocationRetries(int max, LongSupplier clock, SignalsReceiver.Log log) {
+        this.max = max;
+        this.clock = clock;
+        this.log = log;
+    }
+
+    long now() {
+        return clock.getAsLong();
+    }
+
+    /** Keeps revocations for retry; one already kept for the same event and subject is replaced. */
+    void keep(List<Retry> unapplied) {
+        synchronized (retries) {
+            for (Retry retry : unapplied) {
+                retries.remove(retry.key());
+                retries.put(retry.key(), retry);
+            }
+            while (retries.size() > max) {
+                String oldest = retries.keySet().iterator().next();
+                log.error("ssf-retry-limit: a revocation of cached sessions (" + retries.get(oldest).eventType()
+                        + ") is dropped from the retry list, which is full");
+                retries.remove(oldest);
+            }
+        }
+    }
+
+    /**
+     * Tries each kept revocation once; {@code apply} answers whether it was
+     * applied. One applied, or older than {@code keepMs}, is dropped.
+     */
+    void apply(long keepMs, Predicate<Retry> apply) {
+        List<Retry> pending;
+        synchronized (retries) {
+            if (retries.isEmpty()) return;
+            pending = new ArrayList<>(retries.values());
+        }
+        long now = now();
+        for (Retry retry : pending) {
+            boolean done = now - retry.since() >= keepMs;
+            if (!done) {
+                try {
+                    done = apply.test(retry);
+                } catch (RuntimeException err) {
+                    Caught.warn(err);
+                }
+                if (done) log.info("ssf: a revocation of cached sessions (" + retry.eventType() + ") kept for retry is applied");
+            }
+            if (done) {
+                synchronized (retries) {
+                    retries.remove(retry.key(), retry);
+                }
+            }
+        }
+    }
+
+    int size() {
+        synchronized (retries) {
+            return retries.size();
+        }
+    }
+}
