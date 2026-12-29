@@ -261,13 +261,22 @@ class SignalsReceiverTest {
                     }
                 }
                 Throwable failure = fail;
-                if (failure instanceof Error error) throw error;
-                if (failure instanceof RuntimeException runtime) throw runtime;
+                if (failure != null) throw SignalsReceiverTest.<RuntimeException>sneaky(failure);
             }
             Map<String, String> withToken = new LinkedHashMap<>(headers);
             withToken.put("authorization", "Bearer app-token");
             return Http.send(url, method, withToken, body, Map.of(), "ssf");
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T extends Throwable> T sneaky(Throwable err) throws T {
+        throw (T) err;
+    }
+
+    /** Waits until the thread is parked, which in pollOnce() is only the join on the in-flight poll. */
+    private static void waitParked(Thread thread) throws InterruptedException {
+        waitFor(() -> thread.getState() == Thread.State.WAITING, "a caller parked on the poll");
     }
 
     private static void waitFor(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
@@ -280,29 +289,69 @@ class SignalsReceiverTest {
 
     @Test
     void everyCallerWaitingOnAPollGetsItsError() throws Exception {
+        List<Throwable> got = waitersGet(new AssertionError("injected"));
+        for (Throwable err : got) {
+            assertTrue(err instanceof AssertionError, String.valueOf(err));
+            assertEquals("injected", err.getMessage());
+        }
+    }
+
+    @Test
+    void aCheckedExceptionThrownSneakilyStillReachesEveryWaiter() throws Exception {
+        List<Throwable> got = waitersGet(new java.io.IOException("injected"));
+        for (Throwable err : got) {
+            assertTrue(err instanceof OidcError, String.valueOf(err));
+            assertTrue(err.getCause() instanceof java.io.IOException, String.valueOf(err.getCause()));
+            assertEquals("injected", err.getCause().getMessage());
+        }
+    }
+
+    @Test
+    void aPollIntervalBelowTheMinimumIsRefused() {
+        for (long interval : new long[] {0, -1, Long.MIN_VALUE}) {
+            OidcError err = assertThrows(OidcError.class,
+                    () -> SignalsReceiver.builder(stub.base, (ids, event) -> {}).pollIntervalMs(interval));
+            assertEquals("config", err.code);
+            assertEquals("pollIntervalMs is " + interval + "; it must be at least 1", err.getMessage());
+        }
+        SignalsReceiver.builder(stub.base, (ids, event) -> {}).pollIntervalMs(SignalsReceiver.MIN_POLL_INTERVAL_MS);
+    }
+
+    /** Two callers wait on one held poll that then throws; returns what each caller got. */
+    private static List<Throwable> waitersGet(Throwable failure) throws Exception {
         FaultyPolls transport = new FaultyPolls();
         SignalsReceiver receiver = SignalsReceiver.builder(stub.base, (ids, event) -> {})
                 .transport(transport).pollIntervalMs(60_000).log(quiet()).build();
         receiver.start();
         receiver.stop();
-        transport.fail = new AssertionError("injected");
+        transport.fail = failure;
         java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
         transport.hold = release;
         int before = transport.polls.get();
-        java.util.concurrent.ExecutorService pool = Executors.newFixedThreadPool(2);
-        java.util.concurrent.Future<Boolean> first = pool.submit(receiver::pollOnce);
+        List<Throwable> got = new CopyOnWriteArrayList<>();
+        List<Object> returned = new CopyOnWriteArrayList<>();
+        Runnable call = () -> {
+            try {
+                returned.add(receiver.pollOnce());
+            } catch (Throwable err) {
+                got.add(err);
+            }
+        };
+        Thread first = new Thread(call, "waiter-1");
+        first.start();
         assertTrue(transport.entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
-        java.util.concurrent.Future<Boolean> second = pool.submit(receiver::pollOnce);
-        Thread.sleep(200);
+        waitParked(first);
+        Thread second = new Thread(call, "waiter-2");
+        second.start();
+        waitParked(second);
         release.countDown();
-        for (java.util.concurrent.Future<Boolean> waiter : List.of(first, second)) {
-            java.util.concurrent.ExecutionException err = assertThrows(java.util.concurrent.ExecutionException.class,
-                    () -> waiter.get(10, java.util.concurrent.TimeUnit.SECONDS));
-            assertTrue(err.getCause() instanceof AssertionError, String.valueOf(err.getCause()));
-            assertEquals("injected", err.getCause().getMessage());
-        }
+        first.join(10_000);
+        second.join(10_000);
+        assertFalse(first.isAlive() || second.isAlive(), "a caller still waits on the poll");
+        assertEquals(List.of(), returned, "a caller got an answer from a failed poll");
+        assertEquals(2, got.size(), String.valueOf(got));
         assertEquals(before + 1, transport.polls.get(), "both callers waited on the one poll");
-        pool.shutdown();
+        return got;
     }
 
     @Test
@@ -323,6 +372,10 @@ class SignalsReceiverTest {
             waitFor(() -> seen.contains(jti), "the SET after the errors");
         } finally {
             receiver.stop();
+            // The loop may stop before its acknowledgement is sent: leave no SET for another test.
+            synchronized (stub.queue) { stub.queue.clear(); }
+            // Another test asserts the order of what is acknowledged.
+            stub.acked.removeAll(seen);
         }
     }
 
@@ -342,8 +395,15 @@ class SignalsReceiverTest {
                 Map.of("format", "iss_sub", "iss", stub.base, "sub", "urn:uuid:frank"), null, signing, null, null);
         receiver.pollOnce();
         assertTrue(seen.contains(jti));
+        // A poll that fails in the transport keeps the acknowledgement for the next one.
+        transport.fail = new java.io.UncheckedIOException(new java.io.IOException("injected"));
+        assertThrows(java.io.UncheckedIOException.class, receiver::pollOnce);
+        assertFalse(stub.acked.contains(jti));
+        transport.fail = null;
         receiver.pollOnce();
         assertTrue(stub.acked.contains(jti));
+        synchronized (stub.queue) { assertFalse(stub.queue.containsKey(jti)); }
+        stub.acked.remove(jti);
     }
 
     @Test
@@ -353,15 +413,18 @@ class SignalsReceiverTest {
                 .transport(transport).pollIntervalMs(25).log(quiet()).build();
         transport.fail = new StackOverflowError("injected");
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
-        List<Throwable> uncaught = new CopyOnWriteArrayList<>();
-        Thread.setDefaultUncaughtExceptionHandler((thread, err) -> uncaught.add(err));
+        List<Thread> stopped = new CopyOnWriteArrayList<>();
+        Thread.setDefaultUncaughtExceptionHandler((thread, err) -> {
+            if (err instanceof StackOverflowError && "ssf-poll".equals(thread.getName())) stopped.add(thread);
+        });
         try {
             receiver.start();
-            waitFor(() -> uncaught.stream().anyMatch(err -> err instanceof StackOverflowError), "the loop to stop");
+            waitFor(() -> !stopped.isEmpty(), "the loop to stop");
+            stopped.get(0).join(10_000);
+            assertFalse(stopped.get(0).isAlive(), "the poll loop is still running");
             int after = transport.polls.get();
-            Thread.sleep(500);
-            assertEquals(after, transport.polls.get(), "the loop polled again");
             assertThrows(StackOverflowError.class, receiver::pollOnce);
+            assertEquals(after + 1, transport.polls.get(), "only the caller's poll ran");
         } finally {
             receiver.stop();
             Thread.setDefaultUncaughtExceptionHandler(previous);
