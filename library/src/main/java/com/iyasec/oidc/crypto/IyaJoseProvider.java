@@ -3,6 +3,7 @@
 package com.iyasec.oidc.crypto;
 
 import com.iyasec.oidc.Caught;
+import com.iyasec.oidc.Codec;
 import com.nimbusds.jose.CriticalHeaderParamsAware;
 import com.nimbusds.jose.EncryptionMethod;
 import com.nimbusds.jose.JOSEException;
@@ -67,7 +68,6 @@ import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
 
@@ -643,10 +643,8 @@ public final class IyaJoseProvider implements JoseProvider {
     }
 
     private static byte[] b64u(Object value) {
-        if (!(value instanceof String text) || !text.matches("[A-Za-z0-9_-]*")) {
-            throw new IllegalArgumentException("a key member is not base64url");
-        }
-        return Base64.getUrlDecoder().decode(text);
+        if (!(value instanceof String text)) throw new IllegalArgumentException("a key member is not base64url");
+        return Codec.b64UrlDecode(text, "a key member");
     }
 
     private static String text(Object value) {

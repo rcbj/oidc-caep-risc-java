@@ -759,8 +759,12 @@ public final class ClientKey {
     }
 
     private static byte[] b64u(String text) {
-        if (!text.matches("[A-Za-z0-9_-]*")) throw new OidcError("config", "a JWK member is not base64url");
-        return Base64.getUrlDecoder().decode(text);
+        try {
+            return Codec.b64UrlDecode(text, "a JWK member");
+        } catch (IllegalArgumentException err) {
+            Caught.error(err);
+            throw new OidcError("config", "a JWK member is not base64url", err);
+        }
     }
 
     private static String text(Object value) {

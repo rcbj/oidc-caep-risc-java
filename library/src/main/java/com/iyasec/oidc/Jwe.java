@@ -20,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -142,6 +141,8 @@ public final class Jwe {
                 if ("RSA".equals(key.get("kty")) && new BigInteger(1, member(key, "n")).bitLength() < ClientKey.MIN_RSA_BITS) {
                     throw new IllegalArgumentException("RSA key below 2048 bits");
                 }
+                strictMembers(key);
+                if (header.get("epk") instanceof Map<?, ?> epk) strictMembers(epk);
                 String crv = key.get("crv") instanceof String value ? value : null;
                 AlgorithmTable.Row row = AlgorithmTable.jweAlg(alg, crv);
                 if (row == null || (!integrated && AlgorithmTable.jweEnc(enc) == null)) throw new IllegalArgumentException("no provider");
@@ -170,6 +171,13 @@ public final class Jwe {
         } catch (Exception err) {
             Caught.warn(err);
             return false;
+        }
+    }
+
+    // Every base64url member is decoded strictly here, before a provider decodes it its own way.
+    private static void strictMembers(Map<?, ?> jwk) {
+        for (String name : List.of("n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y", "pub", "priv")) {
+            if (jwk.get(name) != null) b64u(String.valueOf(jwk.get(name)));
         }
     }
 
@@ -370,7 +378,6 @@ public final class Jwe {
     }
 
     private static byte[] b64u(String text) {
-        if (!text.matches("[A-Za-z0-9_-]*")) throw new IllegalArgumentException("not base64url");
-        return Base64.getUrlDecoder().decode(text);
+        return Codec.b64UrlDecode(text, "a JWE part");
     }
 }

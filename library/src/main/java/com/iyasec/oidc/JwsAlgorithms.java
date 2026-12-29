@@ -15,7 +15,6 @@ import com.nimbusds.jose.util.Base64URL;
 import java.math.BigInteger;
 import java.security.PublicKey;
 import java.security.interfaces.RSAPublicKey;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -103,6 +102,9 @@ public final class JwsAlgorithms {
     public static boolean verifyCompact(Map<String, ?> jwk, String alg, String token) {
         if (token == null || !acceptable(jwk, alg)) return false;
         try {
+            String[] parts = token.split("\\.", -1);
+            if (parts.length != 3) return false;
+            for (String part : parts) Codec.b64UrlDecode(part, "a JWS part");
             JWSObject jws = JWSObject.parse(token);
             if (!alg.equals(jws.getHeader().getAlgorithm().getName())) return false;
             return jws.verify(provider(alg).verifier(jwk, alg));
@@ -144,6 +146,10 @@ public final class JwsAlgorithms {
     private static boolean acceptable(Map<String, ?> jwk, String alg) {
         if (!keyFits(jwk, alg)) return false;
         try {
+            // Every base64url member is decoded strictly here, before a provider decodes it its own way.
+            for (String name : List.of("n", "e", "x", "y", "pub")) {
+                if (jwk.get(name) != null) b64u(jwk.get(name));
+            }
             switch (keyType(alg)) {
                 case "RSA": {
                     BigInteger n = new BigInteger(1, b64u(jwk.get("n")));
@@ -168,10 +174,8 @@ public final class JwsAlgorithms {
     }
 
     private static byte[] b64u(Object value) {
-        if (!(value instanceof String text) || !text.matches("[A-Za-z0-9_-]*")) {
-            throw new IllegalArgumentException("a key member is not base64url");
-        }
-        return Base64.getUrlDecoder().decode(text);
+        if (!(value instanceof String text)) throw new IllegalArgumentException("a key member is not base64url");
+        return Codec.b64UrlDecode(text, "a key member");
     }
 
     private static String text(Object value) {

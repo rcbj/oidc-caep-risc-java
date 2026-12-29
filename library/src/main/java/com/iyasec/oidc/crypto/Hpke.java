@@ -405,7 +405,6 @@ public final class Hpke {
     public static byte[] member(Map<String, ?> jwk, String name) {
         Object value = jwk.get(name);
         if (!(value instanceof String text)) throw new IllegalArgumentException("the JWK has no " + name);
-        if (!text.matches("[A-Za-z0-9_-]*")) throw new IllegalArgumentException("not base64url");
-        return java.util.Base64.getUrlDecoder().decode(text);
+        return com.iyasec.oidc.Codec.b64UrlDecode(text, "a JWK member");
     }
 }

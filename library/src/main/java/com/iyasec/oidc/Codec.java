@@ -18,13 +18,24 @@ public final class Codec {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(data);
     }
 
+    /**
+     * Decodes unpadded base64url strictly: only the URL alphabet, no length of 1 mod 4,
+     * and the one canonical encoding (the unused low bits of the last character are zero),
+     * so a value has exactly one accepted text.
+     *
+     * @param value the text
+     * @param what what it is, for the error
+     * @return the octets
+     */
     public static byte[] b64UrlDecode(String value, String what) {
-        if (value == null || !value.matches("^[A-Za-z0-9_-]*$")) {
+        if (value == null || !value.matches("^[A-Za-z0-9_-]*$") || value.length() % 4 == 1) {
             throw new IllegalArgumentException(what + " is not base64url");
         }
         int mod = value.length() % 4;
         String padded = mod == 0 ? value : value + "====".substring(mod);
-        return Base64.getUrlDecoder().decode(padded);
+        byte[] out = Base64.getUrlDecoder().decode(padded);
+        if (!b64UrlEncode(out).equals(value)) throw new IllegalArgumentException(what + " is not base64url");
+        return out;
     }
 
     public static String randomToken() {
