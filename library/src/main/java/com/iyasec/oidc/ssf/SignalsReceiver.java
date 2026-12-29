@@ -214,12 +214,15 @@ public final class SignalsReceiver {
                 Thread worker = new Thread(() -> {
                     try {
                         boolean more = pollNow();
-                        reportPep(pepStream);
                         mine.done.complete(more);
+                        reportPep(pepStream);
                     } catch (Throwable err) {
+                        // The waiters get the error first, whatever reporting it does next.
+                        mine.done.completeExceptionally(err);
                         Caught.error(err);
                         reportPep(EventStream.DOWN);
-                        mine.done.completeExceptionally(err);
+                    } finally {
+                        if (!mine.done.isDone()) mine.done.completeExceptionally(new OidcError("ssf", "the poll ended without an answer"));
                     }
                 }, "ssf-poll-once");
                 worker.setDaemon(true);
@@ -243,7 +246,15 @@ public final class SignalsReceiver {
             long delay = pollIntervalMs;
             try {
                 if (pollOnce()) delay = 0;
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                // The one kind the loop does not survive: stop, say so, and let it through.
+                running = false;
+                Caught.error(err);
+                reportPep(EventStream.DOWN);
+                log.error("ssf: the poll loop stopped: " + err);
+                throw err;
+            } catch (Throwable err) {
+                // Any other failure, an Error from a handler included: back off and poll again.
                 Caught.warn(err);
                 log.warn("ssf: poll failed: " + err);
                 delay = Math.min(pollIntervalMs * 4, 60_000);
@@ -296,7 +307,9 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     ack.add(jti);
                 }
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.warn(err);
                 log.warn("ssf: SET " + jti + " refused: " + err);
                 String code = err instanceof OidcError oidc && "signature".equals(oidc.code) ? "invalid_key" : "invalid_request";
@@ -358,7 +371,9 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.accept(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err);
                     event.put("ended", false);
@@ -376,7 +391,9 @@ public final class SignalsReceiver {
             for (Consumer<Map<String, Object>> handler : called) {
                 try {
                     handler.accept(event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: a handler for " + eventType + " threw (SET " + jti + " is still acknowledged): " + err);
                 }
