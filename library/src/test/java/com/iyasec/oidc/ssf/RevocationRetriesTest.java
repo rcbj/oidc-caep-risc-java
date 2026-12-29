@@ -66,6 +66,32 @@ class RevocationRetriesTest {
     }
 
     @Test
+    void theSameRevocationKeptTwiceKeepsTheLaterEventTime() {
+        RevocationRetries retries = new RevocationRetries(10, () -> 5L, QUIET);
+        Map<String, Object> who = Map.of("person", "twice");
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", who, 100, 9_000)));
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", who, 200, 4_000)));
+        assertEquals(1, retries.size());
+        List<RevocationRetries.Retry> seen = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> seen.add(one));
+        assertEquals(9_000, seen.get(0).issuedAtMs(), "the later event time is kept");
+        assertEquals(100, seen.get(0).since(), "and the first time it was kept");
+    }
+
+    @Test
+    void theBoundIsTheEndOfTheIatSecondPlusTheSkewAndNeverOverflows() {
+        SignalsReceiver receiver = SignalsReceiver.builder("https://transmitter.example", (ids, event) -> {})
+                .log(QUIET).clock(() -> 7_000L).build();
+        long skew = SignalsReceiver.DEFAULT_REVOCATION_SKEW_SEC * 1000;
+        assertEquals(1_000_999 + skew, receiver.revocationBound(1_000L));
+        assertEquals(7_000 + skew, receiver.revocationBound(null), "without iat: this receiver's clock");
+        assertEquals(Long.MAX_VALUE, receiver.revocationBound(Long.MAX_VALUE / 10));
+        SignalsReceiver strict = SignalsReceiver.builder("https://transmitter.example", (ids, event) -> {})
+                .log(QUIET).revocationClockSkewSec(0).build();
+        assertEquals(1_000_999, strict.revocationBound(1_000L));
+    }
+
+    @Test
     void anAppliedRetryIsDroppedAndAFailingOneKept() {
         RevocationRetries retries = new RevocationRetries(10, () -> 5L, QUIET);
         retries.keep(List.of(retry("done", 5), retry("stuck", 5)));

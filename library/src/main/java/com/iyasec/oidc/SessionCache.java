@@ -82,7 +82,9 @@ final class SessionCache {
      *
      * <p>An entry with no {@code createdAt} or {@code lastUsedAt} (written
      * by an earlier version, or by a store that dropped the two fields) is
-     * stamped with now at once, so the lifetimes run from its first read.
+     * stamped at once, so the lifetimes run from its first read; its sign-in
+     * time is recorded as NOT KNOWN (a negative {@code createdAt}), so a
+     * revocation applied late still removes it.
      */
     Entry readSlot(String slot) {
         SessionTokens stored = store.get(slot);
@@ -108,7 +110,7 @@ final class SessionCache {
         }
         boolean unstamped = tokens.createdAt() == 0 || tokens.lastUsedAt() == 0;
         if (unstamped || tokens.lastUsedAt() + TOUCH_MS <= now) {
-            SessionTokens touched = tokens.withTimes(tokens.createdAt() == 0 ? now : tokens.createdAt(), now);
+            SessionTokens touched = tokens.withTimes(tokens.createdAt() == 0 ? -now : tokens.createdAt(), now);
             SessionTokens next = encode(slot, touched, sid, email);
             // A lost race is someone else's newer write: keep what was read.
             if (store.compareAndSet(slot, stored, next)) return new Entry(slot, next, touched, sid, email);
@@ -117,7 +119,8 @@ final class SessionCache {
     }
 
     boolean expired(SessionTokens tokens, long now) {
-        if (absoluteMs > 0 && tokens.createdAt() > 0 && now - tokens.createdAt() >= absoluteMs) return true;
+        long created = Math.abs(tokens.createdAt());
+        if (absoluteMs > 0 && created > 0 && now - created >= absoluteMs) return true;
         return idleMs > 0 && tokens.lastUsedAt() > 0 && now - tokens.lastUsedAt() >= idleMs;
     }
 
@@ -126,18 +129,26 @@ final class SessionCache {
         return slot(NS_SESSION, sessionId);
     }
 
-    /** Stores a new sign-in, replacing whatever the slot held. */
-    String write(String sessionId, SessionTokens tokens, String sid, String email) {
+    /**
+     * Stores a session, replacing whatever the slot held. A sign-in this
+     * relying party completed was made now; a session the application hands
+     * over ({@code signedInNow} false) keeps the {@code createdAt} it
+     * carries, and without one its sign-in time is recorded as not known.
+     */
+    String write(String sessionId, SessionTokens tokens, String sid, String email, boolean signedInNow) {
         String slot = slot(NS_SESSION, sessionId);
         long now = now();
-        store.put(slot, encode(slot, tokens.withTimes(now, now), sid, email));
+        long created = signedInNow ? now : tokens.createdAt() != 0 ? tokens.createdAt() : -now;
+        store.put(slot, encode(slot, tokens.withTimes(created, now), sid, email));
         return slot;
     }
 
     /** Replaces exactly what was read; false when the slot changed or emptied meanwhile. */
     boolean replace(Entry read, SessionTokens next) {
         long now = now();
-        long created = read.tokens().createdAt() == 0 ? now : read.tokens().createdAt();
+        // A refresh is not a sign-in: the creation time (or that it is not
+        // known) carries over, so a late revocation still reaches it.
+        long created = read.tokens().createdAt() == 0 ? -now : read.tokens().createdAt();
         SessionTokens sealed = encode(read.slot(), next.withTimes(created, now), read.sid(), read.email());
         return store.compareAndSet(read.slot(), read.stored(), sealed);
     }
@@ -162,23 +173,30 @@ final class SessionCache {
     /**
      * As {@link #removeAndUnlist(String)}, for a session created at or
      * before {@code createdAtOrBefore} only: a revocation applied late must
-     * not remove a session signed in after the event it carries.
+     * not remove a session signed in after the event it carries. A session
+     * whose sign-in time is not known, or that cannot be opened here, is
+     * removed whatever the bound. The removal is a compare-and-set against
+     * what was read; when it loses, the slot is read once more.
      */
     boolean removeAndUnlist(String slot, long createdAtOrBefore) {
-        SessionTokens stored = store.get(slot);
-        if (stored == null) return false;
-        Map<String, Object> extra = new LinkedHashMap<>();
-        SessionTokens tokens;
-        try {
-            tokens = decode(slot, stored, extra);
-        } catch (CacheSeal.KeyUnavailable unavailable) {
-            Caught.warn(unavailable);
-            tokens = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            SessionTokens stored = store.get(slot);
+            if (stored == null) return false;
+            Map<String, Object> extra = new LinkedHashMap<>();
+            SessionTokens tokens;
+            try {
+                tokens = decode(slot, stored, extra);
+            } catch (CacheSeal.KeyUnavailable unavailable) {
+                Caught.warn(unavailable);
+                tokens = null;
+            }
+            if (tokens != null && tokens.createdAt() > 0 && tokens.createdAt() > createdAtOrBefore) return false;
+            if (store.compareAndSet(slot, stored, null)) {
+                unlist(slot, tokens, extra);
+                return true;
+            }
         }
-        if (tokens != null && tokens.createdAt() > createdAtOrBefore) return false;
-        store.remove(slot);
-        unlist(slot, tokens, extra);
-        return true;
+        return false;
     }
 
     /** Takes a removed session out of the index entries for its subject, sid and email. */

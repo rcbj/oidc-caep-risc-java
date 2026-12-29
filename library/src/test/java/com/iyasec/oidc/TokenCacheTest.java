@@ -519,7 +519,7 @@ class TokenCacheTest {
         store.map.put(slot, new SessionTokens("legacy-user", "at", "Bearer", "rt", null, 0, "openid"));
         assertNotNull(rp.sessionTokens("legacy-plain"));
         SessionTokens stamped = store.map.get(slot);
-        assertEquals(clock.get(), stamped.createdAt(), "stamped at the first read");
+        assertEquals(-clock.get(), stamped.createdAt(), "stamped at the first read, its sign-in time recorded as not known");
         assertEquals(clock.get(), stamped.lastUsedAt());
         clock.addAndGet(601_000);
         assertNull(rp.sessionTokens("legacy-plain"), "and then idle-expired like any other");
@@ -783,14 +783,46 @@ class TokenCacheTest {
         assertEquals(1, receiver.retriesPending());
         receiver.pollOnce();
         assertNotNull(web.sessionTokens("gina-1"), "still not applicable here");
-        // Gina signs in again after the event: the late revocation must not reach that session.
-        webClock.addAndGet(10_000);
+        // Gina signs in again after the event, beyond the allowed skew: the
+        // late revocation must not reach that session.
+        webClock.addAndGet((SignalsReceiver.DEFAULT_REVOCATION_SKEW_SEC + 60) * 1000);
         signInAs(web, "gina", "gina-2");
         keys.switched = true;
         receiver.pollOnce();
         assertEquals(0, receiver.retriesPending());
         assertNull(web.sessionTokens("gina-1"), "the kept revocation removed it once the key arrived");
         assertNotNull(web.sessionTokens("gina-2"), "a session created after the SET's iat stays");
+    }
+
+    /** A session whose sign-in time is not known is reached by a late revocation whatever its bound; a known later one is not. */
+    @Test
+    void aSessionOfUnknownSignInTimeIsRemovedByALateRevocation() {
+        AppStore store = new AppStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 51, (byte) 52));
+        rp.storeSession("handed-over", new SessionTokens("late-user", "at", "Bearer", null, null, 0, "openid"));
+        long future = System.currentTimeMillis() + 3_600_000;
+        rp.storeSession("dated", new SessionTokens("late-user", "at", "Bearer", null, null, 0, "openid", future, future));
+        assertTrue(rp.sessionTokens("handed-over").createdAt() < 0, "an application's session without a time is recorded as not known");
+        assertEquals(1, rp.revokeCachedSessions("late-user", null, null, 1L), "only the unknown one goes for a bound in the past");
+        assertNull(rp.sessionTokens("handed-over"));
+        assertNotNull(rp.sessionTokens("dated"));
+    }
+
+    /** A refresh is not a sign-in: a revocation applied late still removes a session refreshed after the event. */
+    @Test
+    void aSessionRefreshedAfterTheEventIsStillRemovedByALateRevocation() throws Exception {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).cacheClock(clock::get);
+        RelyingPartyTest.stub.expiresIn = 20;
+        signInAs(rp, "refreshed-user", "refreshed-1");
+        long eventAt = clock.get();
+        clock.addAndGet(600_000);
+        int hits = RelyingPartyTest.stub.refreshHits.get();
+        assertNotNull(rp.sessionAccessToken("refreshed-1"));
+        assertTrue(RelyingPartyTest.stub.refreshHits.get() > hits, "the session was refreshed");
+        assertTrue(rp.sessionTokens("refreshed-1").createdAt() <= eventAt, "and kept its sign-in time");
+        assertEquals(1, rp.revokeCachedSessions("refreshed-user", null, null, eventAt));
+        assertNull(rp.sessionTokens("refreshed-1"));
     }
 
     /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */

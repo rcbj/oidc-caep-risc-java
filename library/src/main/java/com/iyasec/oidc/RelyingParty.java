@@ -387,7 +387,7 @@ public final class RelyingParty {
      */
     public void storeSession(String sessionId, SessionTokens tokens) {
         if (!text(sessionId) || tokens == null) throw new OidcError("session", "a session needs an identifier and tokens");
-        keepSession(sessions, sessionId, tokens, tokens.subject(), null, null);
+        keepSession(sessions, sessionId, tokens, tokens.subject(), null, null, false);
     }
 
     /**
@@ -401,7 +401,8 @@ public final class RelyingParty {
      * {@code session} error; the lists written before it, and the session
      * itself when its write fails, are taken back.
      */
-    private void keepSession(SessionCache cache, String sessionId, SessionTokens tokens, String subject, String sid, String email) {
+    private void keepSession(SessionCache cache, String sessionId, SessionTokens tokens, String subject, String sid, String email,
+            boolean signedInNow) {
         String slot = cache.sessionSlot(sessionId);
         List<String[]> listed = new ArrayList<>();
         try {
@@ -414,7 +415,7 @@ public final class RelyingParty {
                     if (cache.index(list[0], list[1], slot)) listed.add(list);
                 }
             }
-            cache.write(sessionId, tokens, sid, email);
+            cache.write(sessionId, tokens, sid, email, signedInNow);
         } catch (RuntimeException err) {
             Caught.error(err);
             for (String[] list : listed) {
@@ -637,7 +638,7 @@ public final class RelyingParty {
                 ? null : login.email.toLowerCase(java.util.Locale.ROOT);
         // The index a Shared Signals event is matched against is in the
         // store, so whichever process receives the event finds the session.
-        keepSession(cache, login.sessionId, sessionTokens(login), login.subject, login.sid, email);
+        keepSession(cache, login.sessionId, sessionTokens(login), login.subject, login.sid, email, true);
         return login;
     }
 

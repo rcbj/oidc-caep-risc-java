@@ -24,7 +24,10 @@ package com.iyasec.oidc;
  *        epoch; 0 when the provider did not say
  * @param scope the granted scope, or null
  * @param createdAt when the sign-in was stored, in milliseconds since the
- *        epoch; 0 when not known (an entry written before this field)
+ *        epoch; 0 when not known (an entry written before this field). A
+ *        negative value is how the cache records that the sign-in time is
+ *        not known: the entry was first seen at {@code -createdAt}, and the
+ *        lifetimes run from then (docs/token-cache.md)
  * @param lastUsedAt when the entry was last read, to the minute; 0 when not known
  */
 public record SessionTokens(String subject, String accessToken, String tokenType, String refreshToken,

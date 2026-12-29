@@ -50,8 +50,13 @@ final class RevocationRetries {
     void keep(List<Retry> unapplied) {
         synchronized (retries) {
             for (Retry retry : unapplied) {
-                retries.remove(retry.key());
-                retries.put(retry.key(), retry);
+                // The same event and subject again: the latest event time
+                // reaches every session the earlier one did, and more.
+                Retry before = retries.remove(retry.key());
+                Retry kept = before == null ? retry
+                        : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
+                                Math.max(before.issuedAtMs(), retry.issuedAtMs()));
+                retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {
                 String oldest = retries.keySet().iterator().next();

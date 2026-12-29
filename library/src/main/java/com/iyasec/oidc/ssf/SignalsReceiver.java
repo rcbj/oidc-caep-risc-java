@@ -96,6 +96,8 @@ public final class SignalsReceiver {
         this.log = builder.log == null ? new PrintLog() : builder.log;
         java.util.function.LongSupplier clock = builder.clock == null ? System::currentTimeMillis : builder.clock;
         this.retries = new RevocationRetries(MAX_RETRIES, clock, this.log);
+        if (builder.revocationSkewSec < 0) throw new OidcError("config", "revocationClockSkewSec must not be negative");
+        this.revocationSkewMs = builder.revocationSkewSec * 1000;
         this.onError = builder.onError;
         this.addSubjects = builder.addSubjects && !subjectsConfiguredOff(builder.relyingParty);
         this.index = builder.index == null ? new MemorySessionIndex() : builder.index;
@@ -381,9 +383,7 @@ public final class SignalsReceiver {
         Map<String, Object> events = map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new OidcError("validation", "the SET carries no events");
         List<RevocationRetries.Retry> unapplied = new ArrayList<>();
-        // iat is in whole seconds: the end of that second, so a session
-        // signed in earlier within it is still covered.
-        long issuedAtMs = payload.get("iat") instanceof Number iat ? iat.longValue() * 1000 + 999 : retries.now();
+        long issuedAtMs = revocationBound(payload.get("iat"));
         Throwable unappliedCause = null;
         for (Map.Entry<String, Object> entry : events.entrySet()) {
             String eventType = entry.getKey();
@@ -492,6 +492,30 @@ public final class SignalsReceiver {
     private void forgetRedelivery(String jti) {
         synchronized (redeliveries) {
             redeliveries.remove(jti);
+        }
+    }
+
+    /** How far a provider's clock may be ahead of this one, by default, for a revocation applied late. */
+    public static final long DEFAULT_REVOCATION_SKEW_SEC = 60;
+    private final long revocationSkewMs;
+
+    /**
+     * The latest creation time a revocation applied late removes: the end
+     * of the SET's {@code iat} second plus the allowed skew, so a session
+     * signed in just before the event on a clock behind the provider's is
+     * still covered. Without an {@code iat}, now on this receiver's clock
+     * (the system clock unless one was given) plus the skew. Clamped, never
+     * overflowing.
+     */
+    long revocationBound(Object iat) {
+        try {
+            long base = iat instanceof Number seconds
+                    ? Math.addExact(Math.multiplyExact(Math.max(0, seconds.longValue()), 1000L), 999L)
+                    : retries.now();
+            return Math.addExact(base, revocationSkewMs);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
         }
     }
 
@@ -943,6 +967,7 @@ public final class SignalsReceiver {
         private long pollIntervalMs = 5000;
         private int maxEvents = 50;
         private java.util.function.LongSupplier clock;
+        private long revocationSkewSec = DEFAULT_REVOCATION_SKEW_SEC;
         private Log log;
         private Consumer<String> onError;
         private boolean addSubjects = true;
@@ -982,8 +1007,15 @@ public final class SignalsReceiver {
         public Builder pollIntervalMs(long pollIntervalMs) { this.pollIntervalMs = pollIntervalMs; return this; }
         public Builder maxEvents(int maxEvents) { this.maxEvents = maxEvents; return this; }
         public Builder log(Log log) { this.log = log; return this; }
-        /** The clock, in epoch milliseconds, the redelivery limit and the retry list are measured with; the system clock by default. */
-        public Builder clock(java.util.function.LongSupplier millis) { this.clock = millis; return this; }
+        /** For tests: the clock, in epoch milliseconds, the redelivery limit and the retry list are measured with; the system clock by default. */
+        Builder clock(java.util.function.LongSupplier millis) { this.clock = millis; return this; }
+        /**
+         * How far the provider's clock may be ahead of this one, in seconds,
+         * when a revocation is applied late: sessions created up to this long
+         * after the SET's {@code iat} are removed too. Default
+         * {@value SignalsReceiver#DEFAULT_REVOCATION_SKEW_SEC}.
+         */
+        public Builder revocationClockSkewSec(long seconds) { this.revocationSkewSec = seconds; return this; }
 
         /**
          * Where a failed subject call or a refused stream update is reported.
