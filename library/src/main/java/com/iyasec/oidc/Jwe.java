@@ -2,36 +2,24 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
+import com.iyasec.oidc.crypto.AlgorithmTable;
+import com.iyasec.oidc.crypto.Hpke;
+import com.iyasec.oidc.crypto.IyaJoseProvider;
 import org.bouncycastle.asn1.x9.X9ECParameters;
-import org.bouncycastle.crypto.agreement.X25519Agreement;
-import org.bouncycastle.crypto.agreement.X448Agreement;
-import org.bouncycastle.crypto.encodings.OAEPEncoding;
-import org.bouncycastle.crypto.digests.SHA256Digest;
-import org.bouncycastle.crypto.engines.RSABlindedEngine;
 import org.bouncycastle.crypto.generators.RSAKeyPairGenerator;
-import org.bouncycastle.crypto.macs.KMAC;
-import org.bouncycastle.crypto.params.KeyParameter;
 import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters;
 import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.crypto.params.X448PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X448PublicKeyParameters;
 import org.bouncycastle.math.ec.ECPoint;
 import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 
-import javax.crypto.Cipher;
-import javax.crypto.Mac;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -50,6 +38,12 @@ import java.util.Map;
  * Content: A128GCM, A192GCM, A256GCM; A128CBC-HS256, A192CBC-HS384 and
  * A256CBC-HS512 only when CBC is allowed. Refused: RSA1_5, RSA-OAEP (SHA-1),
  * {@code dir}, PBES2, A*KW and A*GCMKW, {@code zip}, {@code crit}.
+ *
+ * <p>The checks above are this class's and apply whoever decrypts;
+ * {@link AlgorithmTable} then names the provider. Nimbus JOSE+JWT decrypts RSA-OAEP-256
+ * and ECDH-ES(+A*KW) on the P-curves, and the content of every JWE but Integrated
+ * HPKE. This library's own code ({@link IyaJoseProvider}) derives the content key for
+ * ECDH-ES on X25519 and X448, ML-KEM and HPKE-n-KE, and opens Integrated HPKE.
  *
  * <p>Every failure after the header is read is the one error
  * {@link #FAILED}, whatever went wrong, so a caller learns nothing about why.
@@ -141,26 +135,87 @@ public final class Jwe {
         }
         List<Map<String, Object>> candidates = candidates(keys, alg, header);
         if (candidates.isEmpty()) throw new OidcError("validation", "no decryption key fits the JWE alg " + alg);
-        byte[] aad = parts[0].getBytes(StandardCharsets.US_ASCII);
+        if (!integrated && !partsFit(alg, enc, parts)) throw new OidcError("validation", FAILED);
+        if (!agreementFits(header)) throw new OidcError("validation", FAILED);
         for (Map<String, Object> key : candidates) {
             try {
-                byte[] encryptedKey = b64u(parts[1]);
-                byte[] iv = b64u(parts[2]);
-                byte[] ciphertext = b64u(parts[3]);
-                byte[] tag = b64u(parts[4]);
-                if (integrated) {
-                    if (iv.length != 0 || tag.length != 0) throw new IllegalArgumentException("Integrated HPKE has no IV and no tag");
-                    byte[] shared = Hpke.decap(suite, encryptedKey, key);
-                    return Hpke.open(suite, shared, new byte[0], aad, ciphertext);
+                if ("RSA".equals(key.get("kty")) && new BigInteger(1, member(key, "n")).bitLength() < ClientKey.MIN_RSA_BITS) {
+                    throw new IllegalArgumentException("RSA key below 2048 bits");
                 }
-                byte[] cek = contentKey(alg, enc, header, key, encryptedKey);
-                return content(enc, cek, iv, aad, ciphertext, tag);
+                strictMembers(key);
+                if (header.get("epk") instanceof Map<?, ?> epk) strictMembers(epk);
+                String crv = key.get("crv") instanceof String value ? value : null;
+                AlgorithmTable.Row row = AlgorithmTable.jweAlg(alg, crv);
+                if (row == null || (!integrated && AlgorithmTable.jweEnc(enc) == null)) throw new IllegalArgumentException("no provider");
+                return AlgorithmTable.provider(row).decrypt(token, key, header);
             } catch (Exception err) {
                 // The next candidate key may open it; the caller sees only FAILED.
                 Caught.warn(err);
             }
         }
         throw new OidcError("validation", FAILED);
+    }
+
+    // The part lengths this library has always required, checked before either provider
+    // runs: a direct algorithm has no encrypted key and a wrapping one has one, GCM a
+    // 96-bit IV and a 128-bit tag, CBC a 128-bit IV and a tag half the key's length.
+    private static boolean partsFit(String alg, String enc, String[] parts) {
+        try {
+            byte[] encryptedKey = b64u(parts[1]);
+            byte[] iv = b64u(parts[2]);
+            b64u(parts[3]);
+            byte[] tag = b64u(parts[4]);
+            boolean direct = "ECDH-ES".equals(alg) || (ML_KEM.contains(alg) && !alg.contains("+"));
+            if (direct != (encryptedKey.length == 0)) return false;
+            if (enc.endsWith("GCM")) return iv.length == 12 && tag.length == 16;
+            return iv.length == 16 && tag.length == cekLength(enc) / 2;
+        } catch (Exception err) {
+            Caught.warn(err);
+            return false;
+        }
+    }
+
+    // ECDH-ES: apu and apv are decoded strictly, and an EC epk's x and y are the curve's
+    // full length (RFC 7518 section 6.2.1.2), before a provider reads them its own way.
+    private static boolean agreementFits(Map<String, Object> header) {
+        try {
+            for (String name : List.of("apu", "apv")) {
+                if (header.containsKey(name)) {
+                    if (!(header.get(name) instanceof String value)) return false;
+                    b64u(value);
+                }
+            }
+            if (!header.containsKey("epk")) return true;
+            if (!(header.get("epk") instanceof Map<?, ?> epk)) return false;
+            if ("EC".equals(epk.get("kty"))) {
+                String crv = String.valueOf(epk.get("crv"));
+                if (!List.of("P-256", "P-384", "P-521").contains(crv)) return false;
+                int size = Hpke.fieldSize(crv);
+                if (!(epk.get("x") instanceof String x) || !(epk.get("y") instanceof String y)) return false;
+                return b64u(x).length == size && b64u(y).length == size;
+            }
+            return true;
+        } catch (Exception err) {
+            Caught.warn(err);
+            return false;
+        }
+    }
+
+    // Every base64url member is decoded strictly here, before a provider decodes it its own way.
+    private static void strictMembers(Map<?, ?> jwk) {
+        for (String name : List.of("n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y", "pub", "priv")) {
+            if (jwk.get(name) != null) b64u(String.valueOf(jwk.get(name)));
+        }
+    }
+
+    private static int cekLength(String enc) {
+        return switch (enc) {
+            case "A128GCM" -> 16;
+            case "A192GCM" -> 24;
+            case "A256GCM", "A128CBC-HS256" -> 32;
+            case "A192CBC-HS384" -> 48;
+            default -> 64;
+        };
     }
 
     private static List<Map<String, Object>> candidates(List<Map<String, Object>> keys, String alg, Map<String, Object> header) {
@@ -199,188 +254,11 @@ public final class Jwe {
         return shape[0].equals(kty) && shape[1].equals(crv) && key.get("d") != null;
     }
 
-    private static byte[] contentKey(String alg, String enc, Map<String, Object> header, Map<String, Object> key, byte[] encryptedKey) throws Exception {
-        int cekLength = cekLength(enc);
-        if ("RSA-OAEP-256".equals(alg)) {
-            RSAPrivateCrtKeyParameters rsa = rsaKey(key);
-            OAEPEncoding oaep = new OAEPEncoding(new RSABlindedEngine(), new SHA256Digest(), new SHA256Digest(), null);
-            oaep.init(false, new org.bouncycastle.crypto.params.ParametersWithRandom(rsa, RANDOM));
-            byte[] cek = oaep.processBlock(encryptedKey, 0, encryptedKey.length);
-            if (cek.length != cekLength) throw new IllegalArgumentException("CEK length");
-            return cek;
-        }
-        if (alg.startsWith("ECDH-ES")) {
-            byte[] z = ecdh(key, header.get("epk"));
-            byte[] apu = header.get("apu") instanceof String value ? b64u(value) : new byte[0];
-            byte[] apv = header.get("apv") instanceof String value ? b64u(value) : new byte[0];
-            if ("ECDH-ES".equals(alg)) {
-                if (encryptedKey.length != 0) throw new IllegalArgumentException("direct agreement has no encrypted key");
-                return concatKdf(z, enc, apu, apv, cekLength);
-            }
-            int kekLength = Integer.parseInt(alg.substring(alg.length() - 5, alg.length() - 2)) / 8;
-            return unwrap(concatKdf(z, alg, apu, apv, kekLength), encryptedKey, cekLength);
-        }
-        if (ML_KEM.contains(alg)) {
-            byte[] ek = header.get("ek") instanceof String value ? b64u(value) : null;
-            if (ek == null) throw new IllegalArgumentException("no ek");
-            String base = alg.contains("+") ? alg.substring(0, alg.indexOf('+')) : alg;
-            int kem = switch (base) {
-                case "ML-KEM-512" -> 0x0040;
-                case "ML-KEM-768" -> 0x0041;
-                default -> 0x0042;
-            };
-            byte[] seed = member(key, "priv");
-            if (seed.length != 64) throw new IllegalArgumentException("an ML-KEM priv is the 64-octet seed d || z");
-            byte[] ss = new org.bouncycastle.crypto.kems.MLKEMExtractor(new MLKEMPrivateKeyParameters(Hpke.mlKem(kem), seed)).extractSecret(ek);
-            if (!alg.contains("+")) {
-                if (encryptedKey.length != 0) throw new IllegalArgumentException("direct ML-KEM has no encrypted key");
-                return mlKemKdf(ss, enc, cekLength);
-            }
-            int kekLength = Integer.parseInt(alg.substring(alg.length() - 5, alg.length() - 2)) / 8;
-            return unwrap(mlKemKdf(ss, alg, kekLength), encryptedKey, cekLength);
-        }
-        // HPKE-n-KE: the CEK is HPKE-sealed with empty aad and the Recipient_structure as info.
-        Hpke.Suite suite = Hpke.suiteOf(alg);
-        byte[] ek = header.get("ek") instanceof String value ? b64u(value) : null;
-        if (ek == null) throw new IllegalArgumentException("no ek");
-        byte[] shared = Hpke.decap(suite, ek, key);
-        byte[] cek = Hpke.open(suite, shared, recipientInfo(enc), new byte[0], encryptedKey);
-        if (cek.length != cekLength) throw new IllegalArgumentException("CEK length");
-        return cek;
-    }
-
-    /** "JOSE-HPKE rcpt" || 0xFF || enc || 0xFF (recipient_extra_info empty). */
-    static byte[] recipientInfo(String enc) {
-        return Hpke.concat("JOSE-HPKE rcpt".getBytes(StandardCharsets.US_ASCII), new byte[] {(byte) 0xff},
-                enc.getBytes(StandardCharsets.US_ASCII), new byte[] {(byte) 0xff});
-    }
-
     /**
-     * The ML-KEM JWE key derivation: KMAC256(key = SS, X, L, S = "") with
-     * X = uint32be(len(AlgorithmID)) || AlgorithmID || uint32be(L * 8).
+     * The ML-KEM JWE key derivation ({@link IyaJoseProvider#mlKemKdf}).
      */
     static byte[] mlKemKdf(byte[] sharedSecret, String algorithmId, int length) {
-        byte[] id = algorithmId.getBytes(StandardCharsets.US_ASCII);
-        byte[] x = Hpke.concat(Hpke.i2osp(id.length, 4), id, Hpke.i2osp(length * 8L, 4));
-        KMAC kmac = new KMAC(256, new byte[0]);
-        kmac.init(new KeyParameter(sharedSecret));
-        kmac.update(x, 0, x.length);
-        byte[] out = new byte[length];
-        kmac.doFinal(out, 0, length);
-        return out;
-    }
-
-    /** RFC 7518 section 4.6.2 Concat KDF with SHA-256. */
-    static byte[] concatKdf(byte[] z, String algorithmId, byte[] apu, byte[] apv, int length) throws Exception {
-        byte[] id = algorithmId.getBytes(StandardCharsets.US_ASCII);
-        byte[] other = Hpke.concat(Hpke.i2osp(id.length, 4), id, Hpke.i2osp(apu.length, 4), apu,
-                Hpke.i2osp(apv.length, 4), apv, Hpke.i2osp(length * 8L, 4));
-        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-        byte[] out = new byte[0];
-        for (int counter = 1; out.length < length; counter++) {
-            sha256.update(Hpke.i2osp(counter, 4));
-            sha256.update(z);
-            sha256.update(other);
-            out = Hpke.concat(out, sha256.digest());
-        }
-        return Arrays.copyOf(out, length);
-    }
-
-    private static byte[] ecdh(Map<String, Object> key, Object epkValue) throws Exception {
-        Map<String, Object> epk = Jsons.map(epkValue);
-        if (epk == null) throw new IllegalArgumentException("no epk");
-        String crv = String.valueOf(key.get("crv"));
-        if (!crv.equals(epk.get("crv")) || !String.valueOf(key.get("kty")).equals(epk.get("kty"))) {
-            throw new IllegalArgumentException("the epk is not on the key's curve");
-        }
-        switch (crv) {
-            case "X25519": {
-                byte[] z = new byte[32];
-                X25519Agreement agreement = new X25519Agreement();
-                agreement.init(new X25519PrivateKeyParameters(member(key, "d")));
-                agreement.calculateAgreement(new X25519PublicKeyParameters(member(epk, "x")), z, 0);
-                return z;
-            }
-            case "X448": {
-                byte[] z = new byte[56];
-                X448Agreement agreement = new X448Agreement();
-                agreement.init(new X448PrivateKeyParameters(member(key, "d")));
-                agreement.calculateAgreement(new X448PublicKeyParameters(member(epk, "x")), z, 0);
-                return z;
-            }
-            default: {
-                X9ECParameters curve = Hpke.curve(crv);
-                int size = ClientKey.fieldSize(crv);
-                byte[] x = member(epk, "x");
-                byte[] y = member(epk, "y");
-                if (x.length != size || y.length != size) throw new IllegalArgumentException("epk coordinate length");
-                ECPoint point = curve.getCurve().validatePoint(new BigInteger(1, x), new BigInteger(1, y));
-                ECPoint shared = point.multiply(new BigInteger(1, member(key, "d"))).normalize();
-                if (shared.isInfinity()) throw new IllegalArgumentException("identity");
-                return ClientKey.fixed(shared.getAffineXCoord().toBigInteger(), size);
-            }
-        }
-    }
-
-    private static byte[] unwrap(byte[] kek, byte[] wrapped, int cekLength) throws Exception {
-        Cipher cipher = Cipher.getInstance("AESWrap");
-        cipher.init(Cipher.UNWRAP_MODE, new SecretKeySpec(kek, "AES"));
-        byte[] cek = cipher.unwrap(wrapped, "AES", Cipher.SECRET_KEY).getEncoded();
-        if (cek.length != cekLength) throw new IllegalArgumentException("CEK length");
-        return cek;
-    }
-
-    private static byte[] content(String enc, byte[] cek, byte[] iv, byte[] aad, byte[] ciphertext, byte[] tag) throws Exception {
-        if (enc.endsWith("GCM")) {
-            if (iv.length != 12 || tag.length != 16) throw new IllegalArgumentException("GCM IV or tag length");
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(cek, "AES"), new GCMParameterSpec(128, iv));
-            cipher.updateAAD(aad);
-            return cipher.doFinal(Hpke.concat(ciphertext, tag));
-        }
-        // RFC 7518 section 5.2: MAC_KEY || ENC_KEY, tag = the first half of the HMAC.
-        int half = cek.length / 2;
-        String hmac = "HmacSHA" + (half * 8 * 2 == 256 ? 256 : half * 8 * 2 == 384 ? 384 : 512);
-        if (iv.length != 16 || tag.length != half) throw new IllegalArgumentException("CBC IV or tag length");
-        Mac mac = Mac.getInstance(hmac);
-        mac.init(new SecretKeySpec(Arrays.copyOfRange(cek, 0, half), hmac));
-        mac.update(aad);
-        mac.update(iv);
-        mac.update(ciphertext);
-        mac.update(Hpke.i2osp(aad.length * 8L, 8));
-        byte[] expected = Arrays.copyOf(mac.doFinal(), half);
-        if (!MessageDigest.isEqual(expected, tag)) throw new IllegalArgumentException("CBC-HMAC tag");
-        // The tag is checked before any decryption, so the padding check below is no oracle.
-        if (ciphertext.length == 0 || ciphertext.length % 16 != 0) throw new IllegalArgumentException("CBC length");
-        org.bouncycastle.crypto.BlockCipher cbc = org.bouncycastle.crypto.modes.CBCBlockCipher.newInstance(org.bouncycastle.crypto.engines.AESEngine.newInstance());
-        cbc.init(false, new org.bouncycastle.crypto.params.ParametersWithIV(new org.bouncycastle.crypto.params.KeyParameter(Arrays.copyOfRange(cek, half, cek.length)), iv));
-        byte[] padded = new byte[ciphertext.length];
-        for (int offset = 0; offset < ciphertext.length; offset += 16) cbc.processBlock(ciphertext, offset, padded, offset);
-        int pad = padded[padded.length - 1] & 0xff;
-        if (pad < 1 || pad > 16) throw new IllegalArgumentException("CBC padding");
-        for (int i = padded.length - pad; i < padded.length; i++) {
-            if ((padded[i] & 0xff) != pad) throw new IllegalArgumentException("CBC padding");
-        }
-        return Arrays.copyOf(padded, padded.length - pad);
-    }
-
-    static int cekLength(String enc) {
-        return switch (enc) {
-            case "A128GCM" -> 16;
-            case "A192GCM" -> 24;
-            case "A256GCM", "A128CBC-HS256" -> 32;
-            case "A192CBC-HS384" -> 48;
-            case "A256CBC-HS512" -> 64;
-            default -> throw new IllegalArgumentException("enc");
-        };
-    }
-
-    private static RSAPrivateCrtKeyParameters rsaKey(Map<String, Object> key) {
-        BigInteger n = new BigInteger(1, member(key, "n"));
-        if (n.bitLength() < ClientKey.MIN_RSA_BITS) throw new IllegalArgumentException("RSA key below 2048 bits");
-        return new RSAPrivateCrtKeyParameters(n, new BigInteger(1, member(key, "e")), new BigInteger(1, member(key, "d")),
-                new BigInteger(1, member(key, "p")), new BigInteger(1, member(key, "q")), new BigInteger(1, member(key, "dp")),
-                new BigInteger(1, member(key, "dq")), new BigInteger(1, member(key, "qi")));
+        return IyaJoseProvider.mlKemKdf(sharedSecret, algorithmId, length);
     }
 
     // ---- keys -----------------------------------------------------------------
@@ -508,12 +386,12 @@ public final class Jwe {
             d = new BigInteger(curve.getN().bitLength(), RANDOM);
         } while (d.signum() == 0 || d.compareTo(curve.getN()) >= 0);
         ECPoint q = new FixedPointCombMultiplier().multiply(curve.getG(), d).normalize();
-        int size = ClientKey.fieldSize(crv);
+        int size = Hpke.fieldSize(crv);
         out.put("kty", "EC");
         out.put("crv", crv);
-        out.put("x", Codec.b64UrlEncode(ClientKey.fixed(q.getAffineXCoord().toBigInteger(), size)));
-        out.put("y", Codec.b64UrlEncode(ClientKey.fixed(q.getAffineYCoord().toBigInteger(), size)));
-        out.put("d", Codec.b64UrlEncode(ClientKey.fixed(d, size)));
+        out.put("x", Codec.b64UrlEncode(Hpke.fixed(q.getAffineXCoord().toBigInteger(), size)));
+        out.put("y", Codec.b64UrlEncode(Hpke.fixed(q.getAffineYCoord().toBigInteger(), size)));
+        out.put("d", Codec.b64UrlEncode(Hpke.fixed(d, size)));
     }
 
     private static String uint(BigInteger value) {
@@ -523,13 +401,10 @@ public final class Jwe {
     }
 
     static byte[] member(Map<String, ?> jwk, String name) {
-        Object value = jwk.get(name);
-        if (!(value instanceof String text)) throw new IllegalArgumentException("the JWK has no " + name);
-        return b64u(text);
+        return Hpke.member(jwk, name);
     }
 
     private static byte[] b64u(String text) {
-        if (!text.matches("[A-Za-z0-9_-]*")) throw new IllegalArgumentException("not base64url");
-        return Base64.getUrlDecoder().decode(text);
+        return Codec.b64UrlDecode(text, "a JWE part");
     }
 }

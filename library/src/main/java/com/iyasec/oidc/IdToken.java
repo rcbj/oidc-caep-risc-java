@@ -78,6 +78,9 @@ public final class IdToken {
         if (header.containsKey("crit") && header.get("crit") != null) {
             throw new OidcError("validation", "the ID token has a crit header this client does not understand");
         }
+        if (header.containsKey("b64")) {
+            throw new OidcError("validation", "the ID token has a b64 header (RFC 7797), which this client refuses");
+        }
         boolean strict = checks.get("requireTypAndAtHash") != Boolean.FALSE;
         String typ = header.get("typ") == null ? "" : String.valueOf(header.get("typ")).toLowerCase(Locale.ROOT);
         if (strict && typ.isEmpty()) {
@@ -211,7 +214,7 @@ public final class IdToken {
         List<Map<String, Object>> keys = candidates(jwks, alg, kid);
         if (keys.isEmpty()) throw new OidcError("signature", "signature verification failed: no applicable key");
         for (Map<String, Object> jwk : keys) {
-            if (JwsAlgorithms.verify(jwk, alg, input, signature)) return true;
+            if (JwsAlgorithms.verifyCompact(jwk, alg, token)) return true;
         }
         return false;
     }

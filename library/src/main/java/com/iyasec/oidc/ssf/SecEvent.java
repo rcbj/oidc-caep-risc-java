@@ -50,6 +50,9 @@ public final class SecEvent {
         if (header.containsKey("crit") && header.get("crit") != null) {
             throw new OidcError("signature", "the SET's header has a crit member this receiver does not understand");
         }
+        if (header.containsKey("b64")) {
+            throw new OidcError("signature", "the SET's header has a b64 member (RFC 7797), which this receiver refuses");
+        }
         String kid = header.get("kid") instanceof String text ? text : null;
         List<Map<String, Object>> candidates = new ArrayList<>();
         for (Map<String, Object> jwk : keys) {
@@ -69,9 +72,8 @@ public final class SecEvent {
             Caught.error(err);
             throw new OidcError("signature", "the SET's signature is not base64url", err);
         }
-        byte[] data = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
         for (Map<String, Object> jwk : candidates) {
-            if (JwsAlgorithms.verify(jwk, alg, data, signature)) {
+            if (JwsAlgorithms.verifyCompact(jwk, alg, token)) {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("header", header);
                 out.put("payload", payload);
