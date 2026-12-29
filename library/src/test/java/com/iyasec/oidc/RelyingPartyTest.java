@@ -672,12 +672,17 @@ class RelyingPartyTest {
         RelyingParty rp = RelyingParty.create(config()).sessionStore(store);
         RelyingParty.Transaction request = rp.authorize();
         RelyingParty.Login login = rp.complete(query(manual(request.url).location), request, "s-9");
-        assertEquals("user-1", shared.get("s-9").subject());
-        assertEquals("Bearer", shared.get("s-9").tokenType());
+        // An application store with no key provider: unsealed as before,
+        // under the SHA-256 slot of the session id (docs/token-cache.md).
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "s-9");
+        assertEquals("user-1", shared.get(slot).subject());
+        assertEquals("Bearer", shared.get(slot).tokenType());
         assertEquals(login.accessToken, rp.sessionAccessToken("s-9").accessToken);
         rp.removeSession("s-9");
-        assertTrue(shared.isEmpty());
-        assertEquals(List.of("put s-9", "get s-9", "remove s-9"), calls);
+        assertTrue(shared.isEmpty(), "the session and its index entries are gone: " + shared.keySet());
+        assertTrue(calls.contains("put " + slot));
+        assertTrue(calls.contains("remove " + slot));
+        assertTrue(calls.stream().noneMatch(call -> call.contains("s-9")), "the raw id never reaches the store: " + calls);
     }
 
     static Map<String, Object> proof(String path, String grant) {
