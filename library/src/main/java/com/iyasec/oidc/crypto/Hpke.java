@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
-package com.iyasec.oidc;
+package com.iyasec.oidc.crypto;
 
 import org.bouncycastle.asn1.x9.X9ECParameters;
 import org.bouncycastle.crypto.agreement.X25519Agreement;
@@ -41,20 +41,24 @@ import java.util.Map;
  * (two-stage) and SHAKE256 (one-stage, draft-ietf-hpke-pq). AEADs: AES-128-GCM,
  * AES-256-GCM, ChaCha20-Poly1305. Written from the specifications; Bouncy Castle
  * supplies ML-KEM, X25519/X448, the curves, SHA-3 and SHAKE.
+ *
+ * <p>This is an {@code iya} engine (see {@link AlgorithmTable}): no released JOSE library
+ * implements the HPKE JWE draft. It is public only so the library's own packages can
+ * reach it; it is not part of the library's API.
  */
-final class Hpke {
+public final class Hpke {
     private static final byte[] HPKE_V1 = "HPKE-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] XWING_LABEL = {0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c};
     private static final SecureRandom RANDOM = new SecureRandom();
 
     /** One JOSE HPKE algorithm: the KEM, KDF and AEAD ids. */
-    record Suite(String alg, int kem, int kdf, int aead) {
-        int nk() {
+    public record Suite(String alg, int kem, int kdf, int aead) {
+        public int nk() {
             return aead == 1 ? 16 : 32;
         }
     }
 
-    static final Map<String, Suite> SUITES = new LinkedHashMap<>();
+    public static final Map<String, Suite> SUITES = new LinkedHashMap<>();
 
     static {
         suite("HPKE-0", 0x0010, 1, 1);
@@ -83,7 +87,7 @@ final class Hpke {
     }
 
     /** The suite of an Integrated ({@code HPKE-n}) or Key Encryption ({@code HPKE-n-KE}) alg; null for none. */
-    static Suite suiteOf(String alg) {
+    public static Suite suiteOf(String alg) {
         if (alg == null) return null;
         if (alg.endsWith("-KE")) {
             if ("HPKE-4-KE".equals(alg) || "HPKE-6-KE".equals(alg)) return null;
@@ -93,7 +97,7 @@ final class Hpke {
     }
 
     /** The JWK the suite's recipient key is: kty, and crv or the AKP alg. */
-    static String[] keyShape(Suite suite) {
+    public static String[] keyShape(Suite suite) {
         return switch (suite.kem) {
             case 0x0010 -> new String[] {"EC", "P-256"};
             case 0x0011 -> new String[] {"EC", "P-384"};
@@ -107,23 +111,23 @@ final class Hpke {
     // ---- KEMs ----------------------------------------------------------------
 
     /** The KEM shared secret for the encapsulated key {@code enc} and the recipient's private JWK. */
-    static byte[] decap(Suite suite, byte[] enc, Map<String, ?> jwk) throws Exception {
+    public static byte[] decap(Suite suite, byte[] enc, Map<String, ?> jwk) throws Exception {
         switch (suite.kem) {
             case 0x0010: case 0x0011: case 0x0012: {
                 String crv = keyShape(suite)[1];
                 X9ECParameters curve = curve(crv);
-                BigInteger d = new BigInteger(1, Jwe.member(jwk, "d"));
+                BigInteger d = new BigInteger(1, member(jwk, "d"));
                 ECPoint pkE = curve.getCurve().decodePoint(enc);
                 if (pkE.isInfinity() || enc[0] != 0x04) throw new IllegalArgumentException("enc is not an uncompressed point");
                 ECPoint shared = pkE.multiply(d).normalize();
                 if (shared.isInfinity()) throw new IllegalArgumentException("the shared point is the identity");
-                int size = ClientKey.fieldSize(crv);
-                byte[] dh = ClientKey.fixed(shared.getAffineXCoord().toBigInteger(), size);
+                int size = fieldSize(crv);
+                byte[] dh = fixed(shared.getAffineXCoord().toBigInteger(), size);
                 byte[] pkRm = new FixedPointCombMultiplier().multiply(curve.getG(), d).normalize().getEncoded(false);
                 return dhkemSecret(suite.kem, dh, concat(enc, pkRm));
             }
             case 0x0020: {
-                X25519PrivateKeyParameters sk = new X25519PrivateKeyParameters(Jwe.member(jwk, "d"));
+                X25519PrivateKeyParameters sk = new X25519PrivateKeyParameters(member(jwk, "d"));
                 byte[] dh = new byte[32];
                 X25519Agreement agreement = new X25519Agreement();
                 agreement.init(sk);
@@ -131,7 +135,7 @@ final class Hpke {
                 return dhkemSecret(suite.kem, dh, concat(enc, sk.generatePublicKey().getEncoded()));
             }
             case 0x0021: {
-                X448PrivateKeyParameters sk = new X448PrivateKeyParameters(Jwe.member(jwk, "d"));
+                X448PrivateKeyParameters sk = new X448PrivateKeyParameters(member(jwk, "d"));
                 byte[] dh = new byte[56];
                 X448Agreement agreement = new X448Agreement();
                 agreement.init(sk);
@@ -139,9 +143,9 @@ final class Hpke {
                 return dhkemSecret(suite.kem, dh, concat(enc, sk.generatePublicKey().getEncoded()));
             }
             case 0x0040: case 0x0041: case 0x0042:
-                return mlKemDecap(mlKem(suite.kem), Jwe.member(jwk, "priv"), enc);
+                return mlKemDecap(mlKem(suite.kem), member(jwk, "priv"), enc);
             case 0x647a: {
-                byte[] seed = Jwe.member(jwk, "priv");
+                byte[] seed = member(jwk, "priv");
                 if (seed.length != 32) throw new IllegalArgumentException("an X-Wing priv is a 32-octet seed");
                 byte[] expanded = shake256(seed, 96);
                 byte[] ctM = Arrays.copyOfRange(enc, 0, 1088);
@@ -157,7 +161,7 @@ final class Hpke {
             }
             case 0x0050: case 0x0051: {
                 boolean p256 = suite.kem == 0x0050;
-                byte[] seed = Jwe.member(jwk, "priv");
+                byte[] seed = member(jwk, "priv");
                 if (seed.length != 32) throw new IllegalArgumentException("a hybrid KEM priv is a 32-octet seed");
                 MLKEMParameters parameters = p256 ? MLKEMParameters.ml_kem_768 : MLKEMParameters.ml_kem_1024;
                 int ctPq = p256 ? 1088 : 1568;
@@ -169,7 +173,7 @@ final class Hpke {
                 ECPoint pkE = curve.getCurve().decodePoint(ctT);
                 if (ctT[0] != 0x04 || pkE.isInfinity()) throw new IllegalArgumentException("the hybrid ciphertext's point is not uncompressed");
                 ECPoint shared = pkE.multiply(d).normalize();
-                byte[] ssT = ClientKey.fixed(shared.getAffineXCoord().toBigInteger(), ClientKey.fieldSize(crv));
+                byte[] ssT = fixed(shared.getAffineXCoord().toBigInteger(), fieldSize(crv));
                 byte[] ekT = new FixedPointCombMultiplier().multiply(curve.getG(), d).normalize().getEncoded(false);
                 byte[] ssPq = mlKemDecap(parameters, Arrays.copyOfRange(expanded, 0, 64), Arrays.copyOfRange(enc, 0, ctPq));
                 return sha3(ssPq, ssT, ctT, ekT, (p256 ? "MLKEM768-P256" : "MLKEM1024-P384").getBytes(StandardCharsets.US_ASCII));
@@ -180,7 +184,7 @@ final class Hpke {
     }
 
     /** The public key bytes (JWK {@code pub}) of an AKP PQ HPKE private seed. */
-    static byte[] akpPublic(Suite suite, byte[] priv) {
+    public static byte[] akpPublic(Suite suite, byte[] priv) {
         switch (suite.kem) {
             case 0x0040: case 0x0041: case 0x0042:
                 return new MLKEMPrivateKeyParameters(mlKem(suite.kem), priv).getPublicKey();
@@ -203,7 +207,7 @@ final class Hpke {
     }
 
     /** The private seed length of an AKP HPKE key: 64 for ML-KEM, 32 for the hybrids. */
-    static int akpSeedLength(Suite suite) {
+    public static int akpSeedLength(Suite suite) {
         return suite.kem >= 0x0040 && suite.kem <= 0x0042 ? 64 : 32;
     }
 
@@ -220,7 +224,7 @@ final class Hpke {
     }
 
     private static BigInteger randomScalar(byte[] bytes, String crv) {
-        int n = ClientKey.fieldSize(crv);
+        int n = fieldSize(crv);
         BigInteger order = curve(crv).getN();
         for (int start = 0; start + n <= bytes.length; start += n) {
             BigInteger sk = new BigInteger(1, Arrays.copyOfRange(bytes, start, start + n));
@@ -237,7 +241,7 @@ final class Hpke {
         return extractor.extractSecret(ct);
     }
 
-    static MLKEMParameters mlKem(int kem) {
+    public static MLKEMParameters mlKem(int kem) {
         return switch (kem) {
             case 0x0040 -> MLKEMParameters.ml_kem_512;
             case 0x0041 -> MLKEMParameters.ml_kem_768;
@@ -248,13 +252,13 @@ final class Hpke {
     // ---- key schedule and AEAD -----------------------------------------------
 
     /** HPKE single-shot Open in base mode (empty psk). */
-    static byte[] open(Suite suite, byte[] sharedSecret, byte[] info, byte[] aad, byte[] ciphertext) throws Exception {
+    public static byte[] open(Suite suite, byte[] sharedSecret, byte[] info, byte[] aad, byte[] ciphertext) throws Exception {
         byte[][] keyNonce = keySchedule(suite, sharedSecret, info);
         return aead(suite, false, keyNonce[0], keyNonce[1], aad, ciphertext);
     }
 
     /** HPKE single-shot Seal in base mode, given the KEM's shared secret (tests encapsulate themselves). */
-    static byte[] seal(Suite suite, byte[] sharedSecret, byte[] info, byte[] aad, byte[] plaintext) throws Exception {
+    public static byte[] seal(Suite suite, byte[] sharedSecret, byte[] info, byte[] aad, byte[] plaintext) throws Exception {
         byte[][] keyNonce = keySchedule(suite, sharedSecret, info);
         return aead(suite, true, keyNonce[0], keyNonce[1], aad, plaintext);
     }
@@ -313,7 +317,7 @@ final class Hpke {
         return hkdfExpand(hmac, prk, concat(i2osp(length, 2), HPKE_V1, suiteId, label.getBytes(StandardCharsets.US_ASCII), info), length);
     }
 
-    static byte[] hkdfExpand(String hmac, byte[] prk, byte[] info, int length) throws Exception {
+    public static byte[] hkdfExpand(String hmac, byte[] prk, byte[] info, int length) throws Exception {
         Mac mac = Mac.getInstance(hmac);
         mac.init(new SecretKeySpec(prk, hmac));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -330,7 +334,7 @@ final class Hpke {
 
     // ---- helpers ---------------------------------------------------------------
 
-    static X9ECParameters curve(String crv) {
+    public static X9ECParameters curve(String crv) {
         return CustomNamedCurves.getByName(switch (crv) {
             case "P-256" -> "secp256r1";
             case "P-384" -> "secp384r1";
@@ -338,7 +342,7 @@ final class Hpke {
         });
     }
 
-    static byte[] shake256(byte[] input, int length) {
+    public static byte[] shake256(byte[] input, int length) {
         SHAKEDigest shake = new SHAKEDigest(256);
         shake.update(input, 0, input.length);
         byte[] out = new byte[length];
@@ -358,7 +362,7 @@ final class Hpke {
         return concat(i2osp(value.length, 2), value);
     }
 
-    static byte[] i2osp(long value, int length) {
+    public static byte[] i2osp(long value, int length) {
         byte[] out = new byte[length];
         for (int i = length - 1; i >= 0; i--) {
             out[i] = (byte) value;
@@ -367,15 +371,40 @@ final class Hpke {
         return out;
     }
 
-    static byte[] concat(byte[]... parts) {
+    public static byte[] concat(byte[]... parts) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts) out.writeBytes(part);
         return out.toByteArray();
     }
 
-    static byte[] random(int length) {
+    public static byte[] random(int length) {
         byte[] out = new byte[length];
         RANDOM.nextBytes(out);
         return out;
+    }
+
+    /** @return the octet size of a P-curve's field element (32 for anything else) */
+    public static int fieldSize(String crv) {
+        return switch (crv) {
+            case "P-384" -> 48;
+            case "P-521" -> 66;
+            default -> 32;
+        };
+    }
+
+    /** @return the unsigned big-endian value left-padded or cut to {@code size} octets */
+    public static byte[] fixed(BigInteger value, int size) {
+        byte[] raw = value.toByteArray();
+        byte[] out = new byte[size];
+        int copy = Math.min(raw.length, size);
+        System.arraycopy(raw, raw.length - copy, out, size - copy, copy);
+        return out;
+    }
+
+    /** @return a base64url JWK member's octets */
+    public static byte[] member(Map<String, ?> jwk, String name) {
+        Object value = jwk.get(name);
+        if (!(value instanceof String text)) throw new IllegalArgumentException("the JWK has no " + name);
+        return com.iyasec.oidc.Codec.b64UrlDecode(text, "a JWK member");
     }
 }

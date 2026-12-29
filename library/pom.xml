@@ -7,7 +7,7 @@
        The demo is the sibling module ../demo, which is never published. -->
   <groupId>com.iyasec</groupId>
   <artifactId>oidc-caep-risc</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <name>oidc-caep-risc</name>
   <description>Server-side OpenID Connect confidential client: Authorization Code with PKCE, client authentication, and a CAEP and RISC Shared Signals receiver.</description>
   <url>https://github.com/rcbj/oidc-caep-risc-java</url>
@@ -38,9 +38,18 @@
   </properties>
   <dependencies>
     <dependency>
-      <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1 and
-           SHAKE256 for signature verification, through the lightweight API (no provider
-           is registered). Bouncy Castle Licence (MIT-style). -->
+      <!-- JWS and JWE: RSA, ECDSA, HMAC, RSA-OAEP-256, ECDH-ES on the P-curves and every
+           content encryption algorithm (com.iyasec.oidc.crypto.AlgorithmTable names
+           them). Apache License 2.0. Its optional Tink dependency is not added. -->
+      <groupId>com.nimbusds</groupId>
+      <artifactId>nimbus-jose-jwt</artifactId>
+      <version>10.11.1</version>
+    </dependency>
+    <dependency>
+      <!-- What Nimbus does not cover yet: ML-DSA (with the context string composites
+           need), SLH-DSA, EdDSA, ML-KEM, HPKE, X25519 and X448 through the lightweight
+           API, and the secp256k1 JCA objects Nimbus is handed for ES256K (a provider
+           instance; none is registered). Bouncy Castle Licence (MIT-style). -->
       <groupId>org.bouncycastle</groupId>
       <artifactId>bcprov-jdk18on</artifactId>
       <version>1.87</version>
