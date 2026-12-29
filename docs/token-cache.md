@@ -42,7 +42,9 @@ The cipher is the JDK's `AES/GCM/NoPadding`, with a fresh random nonce for every
 
 A `SessionStore` stores a `SessionTokens` record. A sealed entry is a `SessionTokens` whose `tokenType` is `iya-token-cache/v1` and whose `accessToken` is the envelope, every other field empty (`SessionTokens.isSealed()`), so a shared store that already writes the seven fields of `SessionTokens` keeps sealed entries without change.
 
-**An entry that does not open is no session.** A changed byte, an envelope moved from another slot, a `kid` the provider no longer has, or a plaintext entry in a store that now has a key: the entry is deleted, `sessionTokens()` returns null, `sessionAccessToken()` throws `OidcError` code `session` as for a signed-out session, and the person signs in again. It is never an error of its own kind.
+**An entry that is not sound is no session, and is deleted.** A changed byte, an envelope moved from another slot or namespace, or a plaintext entry in a store that now has a key: the entry is deleted, `sessionTokens()` returns null, `sessionAccessToken()` throws `OidcError` code `session` as for a signed-out session, and the person signs in again. It is never an error of its own kind.
+
+**An entry under a key the provider cannot give now is kept.** When the envelope's `kid` is one the provider does not hold (another process already switched to a new key) or the provider throws (a KMS that did not answer), the entry is no session for that read, and nothing is deleted or overwritten: index entries this process cannot open are left as they are, and the session is not added to them. Once the provider has the key, or answers again, the session is there.
 
 ## Key providers
 
@@ -53,17 +55,17 @@ A `SessionStore` stores a `SessionTokens` record. A sealed entry is a `SessionTo
 - **`CacheKeyProvider.of(keys, currentKid, indexKey)`** takes keys from the application's configuration or secret store: every key that may still be needed by kid (32 bytes each), the kid to write with, and a 32-byte index key. Every process sharing the store needs the same provider.
 - **A KMS** is the application's own implementation of the interface: `current()` and `byId()` return data keys the KMS released or unwrapped. No KMS SDK is a dependency of this library.
 
-**Rotation:** add the new key, make it current, keep the old one in `byId` until entries sealed under it have expired (the absolute lifetime at most). **Keep the index key** when rotating: a new index key moves every slot, and every session is lost.
+**Rotation:** first give every process the new key in `byId`, then make it current, and keep the old one in `byId` until entries sealed under it have expired (the absolute lifetime at most). A process that does not hold the new key yet keeps the entries sealed under it and treats them as signed out until it does. **Keep the index key** when rotating: a new index key moves every slot, and every session is lost.
 
 ## Slots
 
 The store is keyed by `base64url(HMAC-SHA-256(indexKey, len‖namespace‖len‖sessionId))`, or SHA-256 of the same bytes for a store with no key. The same holds for the index the Shared Signals revocation uses (subject, provider session `sid`, email to sessions), which lives in the same store under namespaces of its own.
 
-**Upgrading changes the slots**, so sessions an earlier version wrote to a persistent store are not found: each person signs in once more. `rp.storeSession(sessionId, tokens)` writes tokens obtained elsewhere (for example read from the old store) under the new rules. Read the cache through `rp.sessionTokens(sessionId)`, never through `rp.sessionStore()`.
+**`rp.sessionStore().get(...)` now returns sealed records** (`SessionTokens.isSealed()`), keyed by slot: code that read tokens straight from the store reads them through `rp.sessionTokens(sessionId)` instead. **Upgrading changes the slots**, so sessions an earlier version wrote to a persistent store are not found: each person signs in once more. `rp.storeSession(sessionId, tokens)` writes tokens obtained elsewhere (for example read from the old store) under the new rules. Read the cache through `rp.sessionTokens(sessionId)`, never through `rp.sessionStore()`.
 
 ## Lifetimes
 
-Each entry carries `createdAt` and `lastUsedAt`. At every read, an entry idle for `tokenCache.idleTimeoutSec` or older than `tokenCache.absoluteLifetimeSec` is deleted and reported as no session. There are no timers. `lastUsedAt` is written back at most once a minute, by compare-and-set, so most reads write nothing. An entry written by an earlier version has no times and gains them at its first read.
+Each entry carries `createdAt` and `lastUsedAt`. An entry without them (written by an earlier version) is stamped with the time of its first read, which it is written back with at once. **A store with no key keeps a session as the record's nine fields** (`subject`, `accessToken`, `tokenType`, `refreshToken`, `idToken`, `expiresAt`, `scope`, `createdAt`, `lastUsedAt`); one that keeps only the first seven loses the two times on every write, so its sessions are stamped anew at each read and never expire. A sealed entry carries the times inside its envelope. At every read, an entry idle for `tokenCache.idleTimeoutSec` or older than `tokenCache.absoluteLifetimeSec` is deleted and reported as no session. There are no timers. `lastUsedAt` is written back at most once a minute, by compare-and-set, so most reads write nothing. An entry written by an earlier version has no times and gains them at its first read.
 
 ## Refresh
 
@@ -82,7 +84,7 @@ A `SignalsReceiver` built with `.relyingParty(rp)` removes cached tokens through
 | CAEP `credential-change`, `token-claims-change` | every session of the person; the next request signs in again |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the person |
 
-The person is the `iss_sub` subject's `sub`, else its email. RISC `identifier-changed` is now one of the default `eventsRequested`. With no receiver, or one built without `.relyingParty(rp)`, nothing is removed by this library.
+The person is the `iss_sub` subject's `sub`, else its email. Every event in the table is acted on whenever it is delivered. The default `eventsRequested` is unchanged, so an existing stream is not changed on upgrade; RISC `identifier-changed` is not in it, and an application that wants it adds it to `eventsRequested`. With no receiver, or one built without `.relyingParty(rp)`, nothing is removed by this library.
 
 ## Redaction
 

@@ -442,6 +442,89 @@ class TokenCacheTest {
         assertThrows(OidcError.class, () -> CacheKeyProvider.of(Map.of("k", new byte[16]), "k", new byte[32]));
     }
 
+    static byte[] filled(byte value) {
+        byte[] out = new byte[32];
+        java.util.Arrays.fill(out, value);
+        return out;
+    }
+
+    /** A rolling rotation: a process that does not hold the new kid yet keeps the entries it cannot open. */
+    @Test
+    void aProcessWithoutTheNewKidKeepsTheEntries() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty ahead = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty late = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        RelyingParty.Login login = signInAs(ahead, "rolling-user", "rolling");
+        Map<String, SessionTokens> before = new LinkedHashMap<>(store.map);
+        assertNull(late.sessionTokens("rolling"), "not readable here yet");
+        assertThrows(OidcError.class, () -> late.sessionAccessToken("rolling"));
+        signInAs(late, "rolling-user", "other-session");
+        for (Map.Entry<String, SessionTokens> entry : before.entrySet()) {
+            assertEquals(entry.getValue(), store.map.get(entry.getKey()), "nothing it could not open was deleted or overwritten");
+        }
+        assertEquals(login.accessToken, ahead.sessionTokens("rolling").accessToken(), "the process with the key still reads it");
+        assertNotNull(late.sessionTokens("other-session"));
+    }
+
+    /** A key provider that fails (a KMS that did not answer) deletes nothing. */
+    @Test
+    void aProviderThatThrowsDeletesNothing() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider good = sharedKeys("k", (byte) 21, (byte) 22);
+        java.util.concurrent.atomic.AtomicBoolean down = new java.util.concurrent.atomic.AtomicBoolean();
+        CacheKeyProvider flaky = new CacheKeyProvider() {
+            public CacheKey current() {
+                return good.current();
+            }
+
+            public javax.crypto.SecretKey byId(String kid) {
+                if (down.get()) throw new IllegalStateException("the KMS did not answer");
+                return good.byId(kid);
+            }
+
+            public javax.crypto.SecretKey indexKey() {
+                return good.indexKey();
+            }
+        };
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, flaky);
+        RelyingParty.Login login = signInAs(rp, "flaky-user", "flaky");
+        Map<String, SessionTokens> before = new LinkedHashMap<>(store.map);
+        down.set(true);
+        assertNull(rp.sessionTokens("flaky"));
+        assertThrows(OidcError.class, () -> rp.sessionAccessToken("flaky"));
+        assertEquals(before, store.map, "a provider failure deletes nothing");
+        down.set(false);
+        assertEquals(login.accessToken, rp.sessionTokens("flaky").accessToken(), "readable again once the provider answers");
+    }
+
+    /** An unsealed entry with no times (an earlier version's) is stamped at its first read and then expires. */
+    @Test
+    void anUnsealedEntryWithoutTimesIsStampedAndExpires() throws Exception {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        AppStore store = new AppStore();
+        Map<String, Object> config = RelyingPartyTest.config();
+        config.put("tokenCache", Map.of("idleTimeoutSec", 600, "absoluteLifetimeSec", 3600));
+        RelyingParty rp = RelyingParty.create(config).sessionStore(store).cacheClock(clock::get);
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "legacy-plain");
+        store.map.put(slot, new SessionTokens("legacy-user", "at", "Bearer", "rt", null, 0, "openid"));
+        assertNotNull(rp.sessionTokens("legacy-plain"));
+        SessionTokens stamped = store.map.get(slot);
+        assertEquals(clock.get(), stamped.createdAt(), "stamped at the first read");
+        assertEquals(clock.get(), stamped.lastUsedAt());
+        clock.addAndGet(601_000);
+        assertNull(rp.sessionTokens("legacy-plain"), "and then idle-expired like any other");
+        assertNull(store.map.get(slot));
+    }
+
+    @Test
+    void theDefaultRequestedEventsAreUnchanged() {
+        assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.EVENT.get("identifierChanged")),
+                "a new default would change every existing stream");
+        assertTrue(Events.CACHE_REVOKING_EVENTS.contains(Events.EVENT.get("identifierChanged")), "still acted on when delivered");
+    }
+
     static Map<String, Object> complex(String person, String sid) {
         Map<String, Object> subject = new LinkedHashMap<>();
         subject.put("format", "complex");

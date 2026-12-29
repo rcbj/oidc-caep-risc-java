@@ -37,6 +37,20 @@ public final class CacheSeal {
     private CacheSeal() {}
 
     /**
+     * The envelope names a key this provider cannot give now: a kid it does
+     * not hold (another process rotated first), or a provider that failed (a
+     * KMS that did not answer). The entry may be sound, so a caller keeps it
+     * and reports the session as not available; it is never deleted for this.
+     */
+    public static final class KeyUnavailable extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        KeyUnavailable(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
      * The store slot for an identifier: base64url HMAC-SHA-256 under the
      * provider's index key, or plain SHA-256 when there is no provider. The
      * namespace is part of the input, so a session id and a subject never
@@ -92,15 +106,18 @@ public final class CacheSeal {
     }
 
     /**
-     * Opens an envelope. Anything that is not an envelope this provider can
-     * open in this slot (a legacy plaintext entry, another kid, a changed
-     * byte, another slot) is null, never an exception.
+     * Opens an envelope. Null means the entry is not sound and may be
+     * deleted: not an envelope, a changed byte, or an envelope moved from
+     * another slot or namespace, under a key this provider holds. A kid the
+     * provider does not hold, or a provider that throws, is
+     * {@link KeyUnavailable} instead, and the entry must be kept.
      *
      * @param provider the key provider
      * @param namespace the store's namespace
      * @param slot the slot the envelope was read from
      * @param envelope the envelope's JSON
      * @return the plaintext, which the caller wipes, or null
+     * @throws KeyUnavailable when the provider has no key for the envelope's kid, or fails
      */
     public static byte[] open(CacheKeyProvider provider, String namespace, String slot, String envelope) {
         if (provider == null || envelope == null || !envelope.startsWith("{")) return null;
@@ -111,14 +128,22 @@ public final class CacheSeal {
                     || !(parsed.get("ct") instanceof String ct)) {
                 return null;
             }
-            SecretKey key = provider.byId(kid);
-            if (key == null) return null;
+            SecretKey key;
+            try {
+                key = provider.byId(kid);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                throw new KeyUnavailable("the token cache key provider failed for kid " + kid, err);
+            }
+            if (key == null) throw new KeyUnavailable("the token cache key provider has no key " + kid, null);
             byte[] iv = Codec.b64UrlDecode(nonce, "nonce");
             if (iv.length != NONCE_BYTES) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
             cipher.updateAAD(aad(namespace, slot, kid));
             return cipher.doFinal(Codec.b64UrlDecode(ct, "ct"));
+        } catch (KeyUnavailable unavailable) {
+            throw unavailable;
         } catch (GeneralSecurityException | RuntimeException err) {
             // Not an envelope that opens here: the caller treats it as no
             // session and deletes it. Nothing about the entry is logged.

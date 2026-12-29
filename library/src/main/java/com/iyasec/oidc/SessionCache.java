@@ -72,16 +72,29 @@ final class SessionCache {
     }
 
     /**
-     * The live entry in a slot, or null. An entry that does not open (a
-     * changed byte, a kid the provider no longer has, a plaintext entry
-     * when there is a key) and an expired one are removed and are no
-     * session.
+     * The live entry in a slot, or null. An entry that is not sound (a
+     * changed byte, an envelope from another slot, a plaintext entry when
+     * there is a key) and an expired one are removed and are no session.
+     * An entry sealed under a key this provider cannot give now (a kid it
+     * does not hold yet, a provider that failed) is no session for this
+     * read and is KEPT: another process, or this one a moment later, can
+     * open it.
+     *
+     * <p>An entry with no {@code createdAt} or {@code lastUsedAt} (written
+     * by an earlier version, or by a store that dropped the two fields) is
+     * stamped with now at once, so the lifetimes run from its first read.
      */
     Entry readSlot(String slot) {
         SessionTokens stored = store.get(slot);
         if (stored == null) return null;
         Map<String, Object> extra = new LinkedHashMap<>();
-        SessionTokens tokens = decode(slot, stored, extra);
+        SessionTokens tokens;
+        try {
+            tokens = decode(slot, stored, extra);
+        } catch (CacheSeal.KeyUnavailable unavailable) {
+            Caught.warn(unavailable);
+            return null;
+        }
         String sid = string(extra.get("sid"));
         String email = string(extra.get("email"));
         long now = now();
@@ -89,7 +102,8 @@ final class SessionCache {
             store.compareAndSet(slot, stored, null);
             return null;
         }
-        if (tokens.lastUsedAt() + TOUCH_MS <= now) {
+        boolean unstamped = tokens.createdAt() == 0 || tokens.lastUsedAt() == 0;
+        if (unstamped || tokens.lastUsedAt() + TOUCH_MS <= now) {
             SessionTokens touched = tokens.withTimes(tokens.createdAt() == 0 ? now : tokens.createdAt(), now);
             SessionTokens next = encode(slot, touched, sid, email);
             // A lost race is someone else's newer write: keep what was read.
@@ -129,7 +143,15 @@ final class SessionCache {
         String slot = slot(NS_SESSION, sessionId);
         SessionTokens stored = store.get(slot);
         Map<String, Object> extra = new LinkedHashMap<>();
-        SessionTokens tokens = stored == null ? null : decode(slot, stored, extra);
+        SessionTokens tokens;
+        try {
+            tokens = stored == null ? null : decode(slot, stored, extra);
+        } catch (CacheSeal.KeyUnavailable unavailable) {
+            // A sign-out removes the session even when its index entries
+            // cannot be read here; they are pruned when next written.
+            Caught.warn(unavailable);
+            tokens = null;
+        }
         store.remove(slot);
         if (tokens == null) return;
         if (extra.isEmpty() && tokens.idToken() != null) {
@@ -159,7 +181,15 @@ final class SessionCache {
         String slot = slot(namespace, value);
         for (int attempt = 0; attempt < CAS_TRIES; attempt++) {
             SessionTokens stored = store.get(slot);
-            List<String> slots = new ArrayList<>(stored == null ? List.of() : indexSlots(namespace, slot, stored));
+            List<String> slots;
+            try {
+                slots = new ArrayList<>(stored == null ? List.of() : indexSlots(namespace, slot, stored));
+            } catch (CacheSeal.KeyUnavailable unavailable) {
+                // Another process sealed it under a key this one lacks:
+                // overwriting would lose the sessions it lists.
+                Caught.warn(unavailable);
+                return;
+            }
             slots.removeIf(other -> other.equals(sessionSlot) || store.get(other) == null);
             slots.add(sessionSlot);
             while (slots.size() > MAX_INDEXED) slots.remove(0);
@@ -174,14 +204,25 @@ final class SessionCache {
         for (int attempt = 0; attempt < CAS_TRIES; attempt++) {
             SessionTokens stored = store.get(slot);
             if (stored == null) return;
-            List<String> slots = new ArrayList<>(indexSlots(namespace, slot, stored));
+            List<String> slots;
+            try {
+                slots = new ArrayList<>(indexSlots(namespace, slot, stored));
+            } catch (CacheSeal.KeyUnavailable unavailable) {
+                Caught.warn(unavailable);
+                return;
+            }
             slots.removeIf(other -> other.equals(sessionSlot) || store.get(other) == null);
             SessionTokens next = slots.isEmpty() ? null : encodeIndex(namespace, slot, slots);
             if (store.compareAndSet(slot, stored, next)) return;
         }
     }
 
-    /** The session slots listed for {@code value}; an expired or unreadable entry lists none. */
+    /**
+     * The session slots listed for {@code value}; an expired or unsound
+     * entry lists none.
+     *
+     * @throws CacheSeal.KeyUnavailable when the entry is sealed under a key this provider cannot give
+     */
     List<String> indexed(String namespace, String value) {
         if (value == null || value.isEmpty()) return List.of();
         String slot = slot(namespace, value);
