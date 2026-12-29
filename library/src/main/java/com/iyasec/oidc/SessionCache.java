@@ -117,6 +117,11 @@ final class SessionCache {
         return idleMs > 0 && tokens.lastUsedAt() > 0 && now - tokens.lastUsedAt() >= idleMs;
     }
 
+    /** The slot a session is kept in. */
+    String sessionSlot(String sessionId) {
+        return slot(NS_SESSION, sessionId);
+    }
+
     /** Stores a new sign-in, replacing whatever the slot held. */
     String write(String sessionId, SessionTokens tokens, String sid, String email) {
         String slot = slot(NS_SESSION, sessionId);
@@ -175,7 +180,18 @@ final class SessionCache {
 
     // ----- the secondary index ------------------------------------------------
 
-    /** Adds a session slot to the index entry for {@code value}. */
+    /**
+     * Adds a session slot to the index entry for {@code value}. It is called
+     * BEFORE the session is written, so a session is never in the store
+     * unlisted. An entry this process cannot open (sealed under a key it
+     * does not hold yet) is not overwritten, and the sign-in is refused with
+     * a retryable error instead; so is a write that keeps losing its race.
+     * Absent sessions are not pruned here: the slot being added is one of
+     * them until its session is written, and a concurrent sign-in of the
+     * same person must not drop it. The list is bounded instead.
+     *
+     * @throws OidcError code {@code session} when the entry cannot be written now
+     */
     void index(String namespace, String value, String sessionSlot) {
         if (value == null || value.isEmpty()) return;
         String slot = slot(namespace, value);
@@ -187,14 +203,15 @@ final class SessionCache {
             } catch (CacheSeal.KeyUnavailable unavailable) {
                 // Another process sealed it under a key this one lacks:
                 // overwriting would lose the sessions it lists.
-                Caught.warn(unavailable);
-                return;
+                throw new OidcError("session", "the session index is sealed under a key this process does not hold yet;"
+                        + " sign in again in a moment", unavailable);
             }
-            slots.removeIf(other -> other.equals(sessionSlot) || store.get(other) == null);
+            slots.removeIf(other -> other.equals(sessionSlot));
             slots.add(sessionSlot);
             while (slots.size() > MAX_INDEXED) slots.remove(0);
             if (store.compareAndSet(slot, stored, encodeIndex(namespace, slot, slots))) return;
         }
+        throw new OidcError("session", "the session index is being changed by too many sign-ins at once; sign in again");
     }
 
     /** Takes a session slot out of the index entry for {@code value}; an empty entry is removed. */
@@ -211,7 +228,7 @@ final class SessionCache {
                 Caught.warn(unavailable);
                 return;
             }
-            slots.removeIf(other -> other.equals(sessionSlot) || store.get(other) == null);
+            slots.removeIf(other -> other.equals(sessionSlot));
             SessionTokens next = slots.isEmpty() ? null : encodeIndex(namespace, slot, slots);
             if (store.compareAndSet(slot, stored, next)) return;
         }

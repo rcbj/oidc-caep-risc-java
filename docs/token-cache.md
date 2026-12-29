@@ -44,7 +44,9 @@ A `SessionStore` stores a `SessionTokens` record. A sealed entry is a `SessionTo
 
 **An entry that is not sound is no session, and is deleted.** A changed byte, an envelope moved from another slot or namespace, or a plaintext entry in a store that now has a key: the entry is deleted, `sessionTokens()` returns null, `sessionAccessToken()` throws `OidcError` code `session` as for a signed-out session, and the person signs in again. It is never an error of its own kind.
 
-**An entry under a key the provider cannot give now is kept.** When the envelope's `kid` is one the provider does not hold (another process already switched to a new key) or the provider throws (a KMS that did not answer), the entry is no session for that read, and nothing is deleted or overwritten: index entries this process cannot open are left as they are, and the session is not added to them. Once the provider has the key, or answers again, the session is there.
+**An entry under a key the provider cannot give now is kept.** When the envelope's `kid` is one the provider does not hold (another process already switched to a new key) or the provider throws (a KMS that did not answer), the entry is no session for that read, and nothing is deleted or overwritten. Once the provider has the key, or answers again, the session is there.
+
+**A session is listed before it is written.** A sign-in first adds the session to the index entries for its subject, `sid` and email, and only then writes the session, so no session is ever in the store where a revocation cannot find it. When one of those index entries is sealed under a key this process does not hold yet, the sign-in is refused with `OidcError` code `session` (sign in again in a moment), and the index entries already written for it are taken back; so are they when the session write itself fails.
 
 ## Key providers
 
@@ -84,7 +86,7 @@ A `SignalsReceiver` built with `.relyingParty(rp)` removes cached tokens through
 | CAEP `credential-change`, `token-claims-change` | every session of the person; the next request signs in again |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the person |
 
-The person is the `iss_sub` subject's `sub`, else its email. Every event in the table is acted on whenever it is delivered. The default `eventsRequested` is unchanged, so an existing stream is not changed on upgrade; RISC `identifier-changed` is not in it, and an application that wants it adds it to `eventsRequested`. With no receiver, or one built without `.relyingParty(rp)`, nothing is removed by this library.
+The person is the `iss_sub` subject's `sub`, else its email. Every event in the table is acted on whenever it is delivered. When the store's index cannot be read by the receiving process (a key it does not hold yet, a provider that failed), the sessions the receiver's own index matched are still removed, and the SET is left unacknowledged, neither accepted nor refused, so the transmitter delivers it again; `onEndSessions` and the handlers may then see it twice. An event the application names in `endOn` is also added to the stream's requested events. The default `eventsRequested` is unchanged, so an existing stream is not changed on upgrade; RISC `identifier-changed` is not in it, and an application that wants it adds it to `eventsRequested`. With no receiver, or one built without `.relyingParty(rp)`, nothing is removed by this library.
 
 ## Redaction
 

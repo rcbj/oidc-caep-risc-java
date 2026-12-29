@@ -387,9 +387,41 @@ public final class RelyingParty {
      */
     public void storeSession(String sessionId, SessionTokens tokens) {
         if (!text(sessionId) || tokens == null) throw new OidcError("session", "a session needs an identifier and tokens");
-        SessionCache cache = sessions;
-        String slot = cache.write(sessionId, tokens, null, null);
-        if (Config.signalsOn(config.get("signals"))) cache.index(SessionCache.NS_SUBJECT, tokens.subject(), slot);
+        keepSession(sessions, sessionId, tokens, tokens.subject(), null, null);
+    }
+
+    /**
+     * Lists a session in the index FIRST and then writes it, so no session
+     * is ever in the store where a Shared Signals revocation cannot find it.
+     * A list that cannot be written now (sealed under a key this process
+     * does not hold yet) refuses the sign-in with a retryable
+     * {@code session} error; the lists written before it, and the session
+     * itself when its write fails, are taken back.
+     */
+    private void keepSession(SessionCache cache, String sessionId, SessionTokens tokens, String subject, String sid, String email) {
+        String slot = cache.sessionSlot(sessionId);
+        List<String[]> listed = new ArrayList<>();
+        try {
+            if (Config.signalsOn(config.get("signals"))) {
+                String[][] lists = {{SessionCache.NS_SUBJECT, subject}, {SessionCache.NS_SID, sid}, {SessionCache.NS_EMAIL, email}};
+                for (String[] list : lists) {
+                    if (!text(list[1])) continue;
+                    cache.index(list[0], list[1], slot);
+                    listed.add(list);
+                }
+            }
+            cache.write(sessionId, tokens, sid, email);
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            for (String[] list : listed) {
+                try {
+                    cache.unindex(list[0], list[1], slot);
+                } catch (RuntimeException undo) {
+                    Caught.warn(undo);
+                }
+            }
+            throw err;
+        }
     }
 
     /** For tests: the clock the cache's lifetimes are measured with. */
@@ -571,14 +603,9 @@ public final class RelyingParty {
         login.sessionId = text(sessionId) ? sessionId : Codec.randomToken();
         SessionCache cache = sessions;
         String email = login.email == null ? null : login.email.toLowerCase(java.util.Locale.ROOT);
-        String slot = cache.write(login.sessionId, sessionTokens(login), login.sid, email);
-        if (Config.signalsOn(config.get("signals"))) {
-            // The index a Shared Signals event is matched against, in the
-            // store, so whichever process receives the event finds it.
-            cache.index(SessionCache.NS_SUBJECT, login.subject, slot);
-            cache.index(SessionCache.NS_SID, login.sid, slot);
-            cache.index(SessionCache.NS_EMAIL, email, slot);
-        }
+        // The index a Shared Signals event is matched against is in the
+        // store, so whichever process receives the event finds the session.
+        keepSession(cache, login.sessionId, sessionTokens(login), login.subject, login.sid, email);
         return login;
     }
 

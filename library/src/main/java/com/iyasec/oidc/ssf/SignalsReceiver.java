@@ -81,6 +81,10 @@ public final class SignalsReceiver {
         this.transport = builder.transport;
         this.relyingParty = builder.relyingParty;
         List<String> events = new ArrayList<>(builder.eventsRequested == null ? Events.DEFAULT_EVENTS_REQUESTED : builder.eventsRequested);
+        // An event the application names in endOn is one it wants delivered.
+        // Only an explicit endOn adds to the list: the default ending events
+        // are all requested already, so a default stream does not change.
+        if (builder.endOn != null) for (String event : builder.endOn) if (!events.contains(event)) events.add(event);
         Pep pep = pepWantingEvents(builder.relyingParty);
         if (pep != null && !events.contains(Pep.POLICIES_CHANGED_EVENT)) events.add(Pep.POLICIES_CHANGED_EVENT);
         this.eventsRequested = List.copyOf(events);
@@ -296,6 +300,10 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     ack.add(jti);
                 }
+            } catch (Redeliver later) {
+                // Neither acknowledged nor refused: the transmitter sends it again.
+                Caught.warn(later);
+                log.warn("ssf: SET " + jti + " is left for redelivery");
             } catch (Exception err) {
                 Caught.warn(err);
                 log.warn("ssf: SET " + jti + " refused: " + err);
@@ -339,6 +347,7 @@ public final class SignalsReceiver {
         }
         Map<String, Object> events = map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new OidcError("validation", "the SET carries no events");
+        Redeliver redeliver = null;
         for (Map.Entry<String, Object> entry : events.entrySet()) {
             String eventType = entry.getKey();
             Map<String, Object> eventBody = map(entry.getValue());
@@ -371,7 +380,14 @@ public final class SignalsReceiver {
                 }
             }
             if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
-                event.put("cacheRemoved", revokeCached(eventType, subject, sessions));
+                try {
+                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions));
+                } catch (Redeliver later) {
+                    // The handlers still run now; the redelivery runs them
+                    // again (delivery is at least once).
+                    redeliver = later;
+                    event.put("cacheRemoved", 0);
+                }
             }
             List<Consumer<Map<String, Object>>> called = new ArrayList<>();
             if (handlers.get(eventType) != null) called.addAll(handlers.get(eventType));
@@ -385,6 +401,7 @@ public final class SignalsReceiver {
                 }
             }
         }
+        if (redeliver != null) throw redeliver;
     }
 
     /**
@@ -398,21 +415,31 @@ public final class SignalsReceiver {
         String sid = subject.get("idpSession") instanceof String text ? text : null;
         String person = subject.get("person") instanceof String text ? text : null;
         String email = subject.get("email") instanceof String text ? text : null;
-        int removed;
+        // The sessions this process's own index matched go first, whatever
+        // happens to the store's index below.
+        for (String localId : localIds) relyingParty.removeSession(localId);
         try {
             if (sid != null && (Events.EVENT.get("sessionRevoked").equals(eventType) || (person == null && email == null))) {
-                removed = relyingParty.revokeCachedSessions(null, sid, null);
-            } else {
-                removed = relyingParty.revokeCachedSessions(person, null, email);
+                return relyingParty.revokeCachedSessions(null, sid, null);
             }
-            // Usually the same entries again; removing one twice is nothing.
-            for (String localId : localIds) relyingParty.removeSession(localId);
+            return relyingParty.revokeCachedSessions(person, null, email);
         } catch (RuntimeException err) {
+            // The store's index could not be read here (a key this process
+            // does not hold yet, a provider that failed): the SET is left
+            // unacknowledged, so the transmitter delivers it again.
             Caught.error(err);
-            log.error("ssf: removing the cached tokens for " + eventType + " failed: " + err);
-            return 0;
+            log.error("ssf: removing the cached tokens for " + eventType + " failed, the SET is left for redelivery: " + err);
+            throw new Redeliver(err);
         }
-        return removed;
+    }
+
+    /** A SET that was verified and could not be acted on yet: neither acknowledged nor refused. */
+    static final class Redeliver extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        Redeliver(Throwable cause) {
+            super("left for redelivery", cause);
+        }
     }
 
     private List<String> sessionsFor(String eventType, Map<String, Object> subject) {

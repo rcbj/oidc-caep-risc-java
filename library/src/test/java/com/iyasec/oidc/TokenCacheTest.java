@@ -460,12 +460,16 @@ class TokenCacheTest {
         Map<String, SessionTokens> before = new LinkedHashMap<>(store.map);
         assertNull(late.sessionTokens("rolling"), "not readable here yet");
         assertThrows(OidcError.class, () -> late.sessionAccessToken("rolling"));
-        signInAs(late, "rolling-user", "other-session");
-        for (Map.Entry<String, SessionTokens> entry : before.entrySet()) {
-            assertEquals(entry.getValue(), store.map.get(entry.getKey()), "nothing it could not open was deleted or overwritten");
-        }
+        // A sign-in here would have to list the session in index entries it
+        // cannot open: it is refused, retryably, and nothing is half-written.
+        OidcError refused = assertThrows(OidcError.class, () -> signInAs(late, "rolling-user", "other-session"));
+        assertEquals("session", refused.code);
+        assertEquals(before, new LinkedHashMap<>(store.map), "nothing was deleted, overwritten or left unlisted");
+        assertNull(late.sessionTokens("other-session"));
         assertEquals(login.accessToken, ahead.sessionTokens("rolling").accessToken(), "the process with the key still reads it");
-        assertNotNull(late.sessionTokens("other-session"));
+        // Another person's sign-in, whose lists it can write, goes through.
+        signInAs(late, "fresh-user", "fresh-session");
+        assertNotNull(late.sessionTokens("fresh-session"));
     }
 
     /** A key provider that fails (a KMS that did not answer) deletes nothing. */
@@ -516,6 +520,61 @@ class TokenCacheTest {
         clock.addAndGet(601_000);
         assertNull(rp.sessionTokens("legacy-plain"), "and then idle-expired like any other");
         assertNull(store.map.get(slot));
+    }
+
+    /** A revocation this process cannot carry out yet is left for redelivery, neither acknowledged nor refused. */
+    @Test
+    void aRevocationThatCannotBeReadIsRedelivered() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "erin", "erin-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "erin"), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertFalse(SignalsReceiverTest.stub.acked.contains(jti), "not acknowledged");
+        assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti), "not refused either");
+        assertNotNull(web.sessionTokens("erin-1"), "nothing could be removed here");
+        // A process that holds the key carries it out from the redelivery.
+        SignalsReceiver able = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(web)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        able.start();
+        able.stop();
+        able.pollOnce();
+        able.pollOnce();
+        assertNull(web.sessionTokens("erin-1"), "the redelivered event removed it");
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti));
+    }
+
+    @Test
+    void endOnNamesAreRequestedAndTheDefaultListIsUnchanged() {
+        String issuer = SignalsReceiverTest.stub.base;
+        SignalsReceiver plain = SignalsReceiver.builder(issuer, (ids, event) -> {}).log(SignalsReceiverTest.quiet()).build();
+        assertEquals(Events.DEFAULT_EVENTS_REQUESTED, plain.eventsRequested());
+        SignalsReceiver opted = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .endOn(List.of(Events.EVENT.get("sessionRevoked"), Events.EVENT.get("identifierChanged")))
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        assertTrue(opted.eventsRequested().contains(Events.EVENT.get("identifierChanged")));
+        assertTrue(opted.eventsRequested().containsAll(Events.DEFAULT_EVENTS_REQUESTED));
     }
 
     @Test
