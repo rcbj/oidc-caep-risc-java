@@ -78,6 +78,9 @@ public final class IdToken {
         if (header.containsKey("crit") && header.get("crit") != null) {
             throw new OidcError("validation", "the ID token has a crit header this client does not understand");
         }
+        if (header.containsKey("b64")) {
+            throw new OidcError("validation", "the ID token has a b64 header (RFC 7797), which this client refuses");
+        }
         boolean strict = checks.get("requireTypAndAtHash") != Boolean.FALSE;
         String typ = header.get("typ") == null ? "" : String.valueOf(header.get("typ")).toLowerCase(Locale.ROOT);
         if (strict && typ.isEmpty()) {

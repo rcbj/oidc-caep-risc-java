@@ -107,6 +107,8 @@ public final class JwsAlgorithms {
             for (String part : parts) Codec.b64UrlDecode(part, "a JWS part");
             JWSObject jws = JWSObject.parse(token);
             if (!alg.equals(jws.getHeader().getAlgorithm().getName())) return false;
+            // RFC 7797's unencoded payload is refused, as is any crit (the verifiers refuse it).
+            if (jws.getHeader().toJSONObject().containsKey("b64")) return false;
             return jws.verify(provider(alg).verifier(jwk, alg));
         } catch (Exception err) {
             Caught.warn(err);

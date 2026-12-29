@@ -184,9 +184,13 @@ public final class IyaJoseProvider implements JoseProvider {
      *
      * @return true only when the signature verifies; a malformed key or signature is false
      */
-    public static boolean verifyRaw(Map<String, ?> jwk, String alg, byte[] input, byte[] signature) {
+    private static boolean verifyRaw(Map<String, ?> jwk, String alg, byte[] input, byte[] signature) {
         try {
-            if ("OKP".equals(text(jwk.get("kty")))) return eddsa(text(jwk.get("crv")), b64u(jwk.get("x")), input, signature);
+            boolean edwards = "EdDSA".equals(alg) || "Ed25519".equals(alg);
+            if (edwards != "OKP".equals(text(jwk.get("kty")))) return false;
+            if ("Ed25519".equals(alg) && !"Ed25519".equals(text(jwk.get("crv")))) return false;
+            if (!edwards && !"AKP".equals(text(jwk.get("kty")))) return false;
+            if (edwards) return eddsa(text(jwk.get("crv")), b64u(jwk.get("x")), input, signature);
             byte[] pub = b64u(jwk.get("pub"));
             if (ML_DSA.containsKey(alg)) return verifyMlDsa(alg, pub, new byte[0], input, signature);
             if (SLH_DSA.containsKey(alg)) return verifySlhDsa(alg, pub, input, signature);

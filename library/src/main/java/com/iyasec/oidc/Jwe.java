@@ -136,6 +136,7 @@ public final class Jwe {
         List<Map<String, Object>> candidates = candidates(keys, alg, header);
         if (candidates.isEmpty()) throw new OidcError("validation", "no decryption key fits the JWE alg " + alg);
         if (!integrated && !partsFit(alg, enc, parts)) throw new OidcError("validation", FAILED);
+        if (!agreementFits(header)) throw new OidcError("validation", FAILED);
         for (Map<String, Object> key : candidates) {
             try {
                 if ("RSA".equals(key.get("kty")) && new BigInteger(1, member(key, "n")).bitLength() < ClientKey.MIN_RSA_BITS) {
@@ -168,6 +169,32 @@ public final class Jwe {
             if (direct != (encryptedKey.length == 0)) return false;
             if (enc.endsWith("GCM")) return iv.length == 12 && tag.length == 16;
             return iv.length == 16 && tag.length == cekLength(enc) / 2;
+        } catch (Exception err) {
+            Caught.warn(err);
+            return false;
+        }
+    }
+
+    // ECDH-ES: apu and apv are decoded strictly, and an EC epk's x and y are the curve's
+    // full length (RFC 7518 section 6.2.1.2), before a provider reads them its own way.
+    private static boolean agreementFits(Map<String, Object> header) {
+        try {
+            for (String name : List.of("apu", "apv")) {
+                if (header.containsKey(name)) {
+                    if (!(header.get(name) instanceof String value)) return false;
+                    b64u(value);
+                }
+            }
+            if (!header.containsKey("epk")) return true;
+            if (!(header.get("epk") instanceof Map<?, ?> epk)) return false;
+            if ("EC".equals(epk.get("kty"))) {
+                String crv = String.valueOf(epk.get("crv"));
+                if (!List.of("P-256", "P-384", "P-521").contains(crv)) return false;
+                int size = Hpke.fieldSize(crv);
+                if (!(epk.get("x") instanceof String x) || !(epk.get("y") instanceof String y)) return false;
+                return b64u(x).length == size && b64u(y).length == size;
+            }
+            return true;
         } catch (Exception err) {
             Caught.warn(err);
             return false;

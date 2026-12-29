@@ -3,6 +3,14 @@
 package com.iyasec.oidc;
 
 import com.iyasec.oidc.ssf.SecEvent;
+import com.nimbusds.jose.EncryptionMethod;
+import com.nimbusds.jose.JWEAlgorithm;
+import com.nimbusds.jose.JWEHeader;
+import com.nimbusds.jose.JWEObject;
+import com.nimbusds.jose.Payload;
+import com.nimbusds.jose.crypto.ECDHEncrypter;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.util.Base64URL;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
@@ -106,5 +114,38 @@ class StrictBase64urlTest {
             checked++;
         }
         assertEquals(4, checked);
+    }
+
+    private static String ecdhJwe(Map<String, Object> recipient, String apu, String apv) throws Exception {
+        JWEHeader.Builder header = new JWEHeader.Builder(JWEAlgorithm.ECDH_ES, EncryptionMethod.A256GCM);
+        if (apu != null) header.agreementPartyUInfo(new Base64URL(apu));
+        if (apv != null) header.agreementPartyVInfo(new Base64URL(apv));
+        JWEObject jwe = new JWEObject(header.build(), new Payload("hello"));
+        jwe.encrypt(new ECDHEncrypter(ECKey.parse(Jwe.publicJwk(recipient)).toECPublicKey()));
+        return jwe.serialize();
+    }
+
+    @Test
+    void anEcdhJweWithANonCanonicalApuOrApvIsRefused() throws Exception {
+        Map<String, Object> key = Jwe.generateKey("ECDH-ES");
+        // "QQ" and "QR" are the same octet; only "QQ" is its base64url.
+        assertEquals("hello", new String(Jwe.decrypt(ecdhJwe(key, "QQ", "QQ"), List.of(key), false), java.nio.charset.StandardCharsets.UTF_8));
+        for (String[] pair : new String[][] {{"QR", null}, {null, "QR"}, {"QR", "QR"}}) {
+            String jwe = ecdhJwe(key, pair[0], pair[1]);
+            OidcError err = assertThrows(OidcError.class, () -> Jwe.decrypt(jwe, List.of(key), false));
+            assertEquals(Jwe.FAILED, err.getMessage());
+        }
+    }
+
+    @Test
+    void aJwsWithAB64HeaderIsRefused() {
+        Map<String, Object> vector = vector("ES256.json");
+        String token = String.valueOf(vector.get("token"));
+        Map<String, Object> header = Jsons.map(Jsons.read(new String(Codec.b64UrlDecode(token.split("\\.")[0], "h"), java.nio.charset.StandardCharsets.UTF_8)));
+        header.put("b64", true);
+        String altered = withPart(token, 0, Codec.b64UrlEncode(Jsons.write(header).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        OidcError err = assertThrows(OidcError.class, () -> SecEvent.verifyCompactJws(altered, SignatureVectorsTest.keys(vector)));
+        assertTrue(err.getMessage().contains("b64"), err.getMessage());
+        assertFalse(JwsAlgorithms.verifyCompact(SignatureVectorsTest.keys(vector).get(0), "ES256", altered));
     }
 }
