@@ -577,6 +577,114 @@ class TokenCacheTest {
         assertTrue(opted.eventsRequested().containsAll(Events.DEFAULT_EVENTS_REQUESTED));
     }
 
+    /** An application store whose put of one slot fails, as a store that is down would. */
+    static final class FailingStore implements SessionStore {
+        final Map<String, SessionTokens> map = new ConcurrentHashMap<>();
+        volatile String failPutFor;
+
+        public SessionTokens get(String slot) {
+            return map.get(slot);
+        }
+
+        public void put(String slot, SessionTokens tokens) {
+            if (slot.equals(failPutFor)) throw new IllegalStateException("the store is down");
+            map.put(slot, tokens);
+        }
+
+        public void remove(String slot) {
+            map.remove(slot);
+        }
+    }
+
+    /** A sign-in that fails to write takes back only what it listed: the session it would have replaced stays listed. */
+    @Test
+    void aFailedReplacementKeepsTheExistingSessionListed() throws Exception {
+        FailingStore store = new FailingStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 31, (byte) 32));
+        signInAs(rp, "roll-user", "same");
+        store.failPutFor = rp.sessionCache().sessionSlot("same");
+        assertThrows(Exception.class, () -> signInAs(rp, "roll-user", "same"));
+        store.failPutFor = null;
+        assertNotNull(rp.sessionTokens("same"), "the earlier session is still stored");
+        assertEquals(1, rp.revokeCachedSessions("roll-user", null, null), "and still listed, so a revocation reaches it");
+        assertNull(rp.sessionTokens("same"));
+    }
+
+    /** A list over its bound signs out the session it drops, so no session stays in the store unlisted. */
+    @Test
+    void evictionFromAFullListSignsOut() {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        int count = SessionCache.MAX_INDEXED + 1;
+        for (int i = 0; i < count; i++) {
+            rp.storeSession("many-" + i, new SessionTokens("many", "at-" + i, "Bearer", null, null, 0, "openid"));
+        }
+        assertNull(rp.sessionTokens("many-0"), "the session dropped from the full list is signed out");
+        assertNotNull(rp.sessionTokens("many-" + (count - 1)));
+        assertEquals(count - 1, rp.revokeCachedSessions("many", null, null));
+        for (int i = 0; i < count; i++) assertNull(rp.sessionTokens("many-" + i), "every session reached: many-" + i);
+    }
+
+    /** A listed slot with no session is kept for a grace period, then pruned; an expired session is unlisted at read. */
+    @Test
+    void deadSlotsArePrunedAfterTheGraceAndExpiredSessionsAreUnlisted() {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        AppStore store = new AppStore();
+        Map<String, Object> config = RelyingPartyTest.config();
+        config.put("tokenCache", Map.of("idleTimeoutSec", 600, "absoluteLifetimeSec", 3600));
+        RelyingParty rp = RelyingParty.create(config).sessionStore(store, sharedKeys("k", (byte) 41, (byte) 42)).cacheClock(clock::get);
+        SessionCache cache = rp.sessionCache();
+        rp.storeSession("dead", new SessionTokens("pruned", "at", "Bearer", null, null, 0, "openid"));
+        store.map.remove(cache.sessionSlot("dead"));
+        rp.storeSession("young", new SessionTokens("pruned", "at", "Bearer", null, null, 0, "openid"));
+        assertEquals(2, cache.indexed(SessionCache.NS_SUBJECT, "pruned").size(), "inside the grace the dead slot stays");
+        clock.addAndGet(SessionCache.PRUNE_GRACE_MS + 1);
+        rp.storeSession("later", new SessionTokens("pruned", "at", "Bearer", null, null, 0, "openid"));
+        assertEquals(List.of(cache.sessionSlot("young"), cache.sessionSlot("later")),
+                cache.indexed(SessionCache.NS_SUBJECT, "pruned"));
+
+        rp.storeSession("idle", new SessionTokens("expiring", "at", "Bearer", null, null, 0, "openid"));
+        clock.addAndGet(601_000);
+        assertNull(rp.sessionTokens("idle"));
+        assertEquals(List.of(), cache.indexed(SessionCache.NS_SUBJECT, "expiring"), "an expired session is unlisted at read");
+    }
+
+    /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */
+    @Test
+    void redeliveryIsBoundedAndAStuckBatchDoesNotSpin() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "frank", "frank-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "frank"), null, SignalsReceiverTest.signing, null, null);
+        try {
+            SignalsReceiverTest.stub.moreAvailable = true;
+            assertFalse(receiver.pollOnce(), "a batch that made no progress does not ask for an immediate poll");
+            for (int i = 1; i < SignalsReceiver.MAX_REDELIVERIES; i++) receiver.pollOnce();
+            receiver.pollOnce();
+        } finally {
+            SignalsReceiverTest.stub.moreAvailable = false;
+        }
+        assertTrue(SignalsReceiverTest.stub.errs.containsKey(jti), "refused after the last delivery allowed");
+        assertFalse(SignalsReceiverTest.stub.acked.contains(jti));
+    }
+
     @Test
     void theDefaultRequestedEventsAreUnchanged() {
         assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.EVENT.get("identifierChanged")),

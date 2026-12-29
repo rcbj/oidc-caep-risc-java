@@ -293,6 +293,7 @@ public final class SignalsReceiver {
         if (payload == null) payload = Map.of();
         Map<String, Object> sets = map(payload.get("sets"));
         if (sets == null) sets = Map.of();
+        int progressed = 0;
         for (Map.Entry<String, Object> entry : sets.entrySet()) {
             String jti = entry.getKey();
             try {
@@ -300,10 +301,28 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     ack.add(jti);
                 }
+                progressed++;
+                forgetRedelivery(jti);
             } catch (Redeliver later) {
-                // Neither acknowledged nor refused: the transmitter sends it again.
                 Caught.warn(later);
-                log.warn("ssf: SET " + jti + " is left for redelivery");
+                if (redeliveryExhausted(jti)) {
+                    // Bounded: after MAX_REDELIVERIES attempts or
+                    // MAX_REDELIVERY_AGE_MS, the SET is refused, so it stops
+                    // coming back and the operator sees why.
+                    log.error("ssf-redelivery-limit: SET " + jti + " could not be applied after "
+                            + MAX_REDELIVERIES + " deliveries and is refused: " + later.getCause());
+                    Map<String, Object> problem = new LinkedHashMap<>();
+                    problem.put("err", "invalid_request");
+                    problem.put("description", "the receiver could not apply this event");
+                    synchronized (ack) {
+                        errs.put(jti, problem);
+                    }
+                    progressed++;
+                    forgetRedelivery(jti);
+                } else {
+                    // Neither acknowledged nor refused: the transmitter sends it again.
+                    log.warn("ssf: SET " + jti + " is left for redelivery");
+                }
             } catch (Exception err) {
                 Caught.warn(err);
                 log.warn("ssf: SET " + jti + " refused: " + err);
@@ -314,8 +333,12 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     errs.put(jti, problem);
                 }
+                progressed++;
             }
         }
+        // A batch of SETs left for redelivery made no progress: polling again
+        // at once would fetch the same batch, so wait for the interval.
+        if (!sets.isEmpty() && progressed == 0) return false;
         return payload.get("moreAvailable") == Boolean.TRUE;
     }
 
@@ -369,7 +392,7 @@ public final class SignalsReceiver {
                     onEnd.accept(sessions, event);
                 } catch (Exception err) {
                     Caught.error(err);
-                    log.error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err);
+                    log.error("ssf: onEndSessions threw for " + eventType + " (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                     event.put("ended", false);
                 }
                 if (event.get("ended") == Boolean.TRUE) {
@@ -397,7 +420,7 @@ public final class SignalsReceiver {
                     handler.accept(event);
                 } catch (Exception err) {
                     Caught.error(err);
-                    log.error("ssf: a handler for " + eventType + " threw (SET " + jti + " is still acknowledged): " + err);
+                    log.error("ssf: a handler for " + eventType + " threw (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                 }
             }
         }
@@ -430,6 +453,30 @@ public final class SignalsReceiver {
             Caught.error(err);
             log.error("ssf: removing the cached tokens for " + eventType + " failed, the SET is left for redelivery: " + err);
             throw new Redeliver(err);
+        }
+    }
+
+    /** How often a SET is left for redelivery before it is refused instead. */
+    static final int MAX_REDELIVERIES = 5;
+    /** How long a SET is left for redelivery, from its first delivery, before it is refused. */
+    static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
+    private static final int REDELIVERIES_REMEMBERED = 10_000;
+    /** jti to {attempts, first seen}; bounded, oldest first. */
+    private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
+
+    private boolean redeliveryExhausted(String jti) {
+        long now = System.currentTimeMillis();
+        synchronized (redeliveries) {
+            long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
+            seen[0]++;
+            while (redeliveries.size() > REDELIVERIES_REMEMBERED) redeliveries.remove(redeliveries.keySet().iterator().next());
+            return seen[0] >= MAX_REDELIVERIES || now - seen[1] >= MAX_REDELIVERY_AGE_MS;
+        }
+    }
+
+    private void forgetRedelivery(String jti) {
+        synchronized (redeliveries) {
+            redeliveries.remove(jti);
         }
     }
 

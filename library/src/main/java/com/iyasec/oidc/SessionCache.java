@@ -98,8 +98,12 @@ final class SessionCache {
         String sid = string(extra.get("sid"));
         String email = string(extra.get("email"));
         long now = now();
-        if (tokens == null || expired(tokens, now)) {
+        if (tokens == null) {
             store.compareAndSet(slot, stored, null);
+            return null;
+        }
+        if (expired(tokens, now)) {
+            if (store.compareAndSet(slot, stored, null)) unlist(slot, tokens, extra);
             return null;
         }
         boolean unstamped = tokens.createdAt() == 0 || tokens.lastUsedAt() == 0;
@@ -138,26 +142,37 @@ final class SessionCache {
         return store.compareAndSet(read.slot(), read.stored(), sealed);
     }
 
-    /** Removes exactly what was read; a newer write by someone else stays. */
-    boolean removeIfUnchanged(Entry read) {
-        return store.compareAndSet(read.slot(), read.stored(), null);
-    }
-
     /** Removes a session and takes it out of the index entries it is listed in. */
     void remove(String sessionId) {
-        String slot = slot(NS_SESSION, sessionId);
+        removeAndUnlist(slot(NS_SESSION, sessionId));
+    }
+
+    /**
+     * Removes the session in a slot and takes it out of its index entries.
+     * A session this process cannot open is still removed; its index
+     * entries keep the dead slot until it is pruned (after
+     * {@link #PRUNE_GRACE_MS}) or the list is next cleared.
+     *
+     * @return whether a session was there
+     */
+    boolean removeAndUnlist(String slot) {
         SessionTokens stored = store.get(slot);
+        if (stored == null) return false;
         Map<String, Object> extra = new LinkedHashMap<>();
         SessionTokens tokens;
         try {
-            tokens = stored == null ? null : decode(slot, stored, extra);
+            tokens = decode(slot, stored, extra);
         } catch (CacheSeal.KeyUnavailable unavailable) {
-            // A sign-out removes the session even when its index entries
-            // cannot be read here; they are pruned when next written.
             Caught.warn(unavailable);
             tokens = null;
         }
         store.remove(slot);
+        unlist(slot, tokens, extra);
+        return true;
+    }
+
+    /** Takes a removed session out of the index entries for its subject, sid and email. */
+    private void unlist(String slot, SessionTokens tokens, Map<String, Object> extra) {
         if (tokens == null) return;
         if (extra.isEmpty() && tokens.idToken() != null) {
             // An unsealed entry has no room for them: the ID token has both.
@@ -174,42 +189,69 @@ final class SessionCache {
         unindex(NS_EMAIL, string(extra.get("email")), slot);
     }
 
-    void removeSlot(String slot) {
-        store.remove(slot);
+    /** Removes what was read (if unchanged) and takes it out of its index entries. */
+    boolean removeIfUnchangedAndUnlist(Entry read) {
+        if (!store.compareAndSet(read.slot(), read.stored(), null)) return false;
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (read.sid() != null) extra.put("sid", read.sid());
+        if (read.email() != null) extra.put("email", read.email());
+        unlist(read.slot(), read.tokens(), extra);
+        return true;
     }
 
     // ----- the secondary index ------------------------------------------------
 
+    /** How long a listed slot with no session is kept: its session may be about to be written. */
+    static final long PRUNE_GRACE_MS = 5 * 60_000L;
+    private static final java.security.SecureRandom REVISIONS = new java.security.SecureRandom();
+
+    /** One listed session: its slot and when it was listed. */
+    private record Listed(String slot, long listedAt) {}
+
     /**
      * Adds a session slot to the index entry for {@code value}. It is called
-     * BEFORE the session is written, so a session is never in the store
+     * BEFORE the session is written, so a session is not left in the store
      * unlisted. An entry this process cannot open (sealed under a key it
      * does not hold yet) is not overwritten, and the sign-in is refused with
      * a retryable error instead; so is a write that keeps losing its race.
-     * Absent sessions are not pruned here: the slot being added is one of
-     * them until its session is written, and a concurrent sign-in of the
-     * same person must not drop it. The list is bounded instead.
      *
+     * <p>A listed slot whose session is absent is pruned only after
+     * {@link #PRUNE_GRACE_MS}: until then it may be a sign-in that has not
+     * written its session yet. When the list is still over
+     * {@link #MAX_INDEXED}, the oldest go, and a live session that goes is
+     * signed out (removed), so no session stays in the store unlisted.
+     *
+     * @return whether the slot was added (false: it was listed already)
      * @throws OidcError code {@code session} when the entry cannot be written now
      */
-    void index(String namespace, String value, String sessionSlot) {
-        if (value == null || value.isEmpty()) return;
+    boolean index(String namespace, String value, String sessionSlot) {
+        if (value == null || value.isEmpty()) return false;
         String slot = slot(namespace, value);
         for (int attempt = 0; attempt < CAS_TRIES; attempt++) {
             SessionTokens stored = store.get(slot);
-            List<String> slots;
+            List<Listed> listed;
             try {
-                slots = new ArrayList<>(stored == null ? List.of() : indexSlots(namespace, slot, stored));
+                listed = new ArrayList<>(stored == null ? List.of() : indexEntries(namespace, slot, stored));
             } catch (CacheSeal.KeyUnavailable unavailable) {
                 // Another process sealed it under a key this one lacks:
                 // overwriting would lose the sessions it lists.
                 throw new OidcError("session", "the session index is sealed under a key this process does not hold yet;"
                         + " sign in again in a moment", unavailable);
             }
-            slots.removeIf(other -> other.equals(sessionSlot));
-            slots.add(sessionSlot);
-            while (slots.size() > MAX_INDEXED) slots.remove(0);
-            if (store.compareAndSet(slot, stored, encodeIndex(namespace, slot, slots))) return;
+            boolean present = false;
+            for (Listed one : listed) if (one.slot().equals(sessionSlot)) present = true;
+            if (present) return false;
+            long now = now();
+            listed.removeIf(one -> now - one.listedAt() >= PRUNE_GRACE_MS && store.get(one.slot()) == null);
+            listed.add(new Listed(sessionSlot, now));
+            List<String> evicted = new ArrayList<>();
+            while (listed.size() > MAX_INDEXED) evicted.add(listed.remove(0).slot());
+            if (store.compareAndSet(slot, stored, encodeIndex(namespace, slot, listed))) {
+                // Evicted from its list means signed out: a session left
+                // in the store unlisted would be out of a revocation's reach.
+                for (String gone : evicted) removeAndUnlist(gone);
+                return true;
+            }
         }
         throw new OidcError("session", "the session index is being changed by too many sign-ins at once; sign in again");
     }
@@ -221,15 +263,15 @@ final class SessionCache {
         for (int attempt = 0; attempt < CAS_TRIES; attempt++) {
             SessionTokens stored = store.get(slot);
             if (stored == null) return;
-            List<String> slots;
+            List<Listed> listed;
             try {
-                slots = new ArrayList<>(indexSlots(namespace, slot, stored));
+                listed = new ArrayList<>(indexEntries(namespace, slot, stored));
             } catch (CacheSeal.KeyUnavailable unavailable) {
                 Caught.warn(unavailable);
                 return;
             }
-            slots.removeIf(other -> other.equals(sessionSlot));
-            SessionTokens next = slots.isEmpty() ? null : encodeIndex(namespace, slot, slots);
+            if (!listed.removeIf(one -> one.slot().equals(sessionSlot))) return;
+            SessionTokens next = listed.isEmpty() ? null : encodeIndex(namespace, slot, listed);
             if (store.compareAndSet(slot, stored, next)) return;
         }
     }
@@ -244,10 +286,12 @@ final class SessionCache {
         if (value == null || value.isEmpty()) return List.of();
         String slot = slot(namespace, value);
         SessionTokens stored = store.get(slot);
-        return stored == null ? List.of() : indexSlots(namespace, slot, stored);
+        List<String> out = new ArrayList<>();
+        if (stored != null) for (Listed one : indexEntries(namespace, slot, stored)) out.add(one.slot());
+        return out;
     }
 
-    private List<String> indexSlots(String namespace, String slot, SessionTokens stored) {
+    private List<Listed> indexEntries(String namespace, String slot, SessionTokens stored) {
         Map<String, Object> body = null;
         if (keys != null) {
             if (stored.isSealed()) body = openJson(namespace, slot, stored.accessToken());
@@ -258,15 +302,33 @@ final class SessionCache {
         if (absoluteMs > 0 && body.get("lastUsedAt") instanceof Number at && now() - at.longValue() >= absoluteMs) {
             return List.of();
         }
-        List<String> out = new ArrayList<>();
-        for (Object item : list) if (item instanceof String text) out.add(text);
+        List<Listed> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> one && one.get("s") instanceof String listedSlot) {
+                out.add(new Listed(listedSlot, one.get("t") instanceof Number at ? at.longValue() : 0));
+            }
+            // An earlier list held bare slots: listed at 0, so prunable once absent.
+            else if (item instanceof String bare) out.add(new Listed(bare, 0));
+        }
         return out;
     }
 
-    private SessionTokens encodeIndex(String namespace, String slot, List<String> slots) {
+    private SessionTokens encodeIndex(String namespace, String slot, List<Listed> listed) {
+        List<Map<String, Object>> slots = new ArrayList<>();
+        for (Listed one : listed) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("s", one.slot());
+            item.put("t", one.listedAt());
+            slots.add(item);
+        }
+        byte[] revision = new byte[16];
+        REVISIONS.nextBytes(revision);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("slots", slots);
         body.put("lastUsedAt", now());
+        // Every write differs, sealed or not, so a compare-and-set against
+        // an earlier read can never match a later write of the same list.
+        body.put("rev", Codec.b64UrlEncode(revision));
         String json = Jsons.write(body);
         if (keys == null) return new SessionTokens(null, null, SessionTokens.INDEX_TYPE, null, null, 0, json, 0, 0);
         byte[] plain = json.getBytes(StandardCharsets.UTF_8);

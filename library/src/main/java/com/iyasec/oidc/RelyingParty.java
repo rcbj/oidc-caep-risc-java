@@ -391,8 +391,11 @@ public final class RelyingParty {
     }
 
     /**
-     * Lists a session in the index FIRST and then writes it, so no session
-     * is ever in the store where a Shared Signals revocation cannot find it.
+     * Lists a session in the index FIRST and then writes it, so a session
+     * is not left in the store where a Shared Signals revocation cannot
+     * find it. A revocation of the same person processed WHILE this sign-in
+     * runs may still miss it; the next revocation, or the session's
+     * lifetime, covers that.
      * A list that cannot be written now (sealed under a key this process
      * does not hold yet) refuses the sign-in with a retryable
      * {@code session} error; the lists written before it, and the session
@@ -406,8 +409,9 @@ public final class RelyingParty {
                 String[][] lists = {{SessionCache.NS_SUBJECT, subject}, {SessionCache.NS_SID, sid}, {SessionCache.NS_EMAIL, email}};
                 for (String[] list : lists) {
                     if (!text(list[1])) continue;
-                    cache.index(list[0], list[1], slot);
-                    listed.add(list);
+                    // Only what this sign-in added is taken back: a slot
+                    // listed already belongs to the session it replaces.
+                    if (cache.index(list[0], list[1], slot)) listed.add(list);
                 }
             }
             cache.write(sessionId, tokens, sid, email);
@@ -422,6 +426,11 @@ public final class RelyingParty {
             }
             throw err;
         }
+    }
+
+    /** For tests: the cache over the current store. */
+    SessionCache sessionCache() {
+        return sessions;
     }
 
     /** For tests: the clock the cache's lifetimes are measured with. */
@@ -459,10 +468,9 @@ public final class RelyingParty {
         if (text(subject)) slots.addAll(cache.indexed(SessionCache.NS_SUBJECT, subject));
         else if (text(email)) slots.addAll(cache.indexed(SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)));
         int removed = 0;
-        for (String slot : slots) {
-            if (cache.store.get(slot) != null) removed++;
-            cache.removeSlot(slot);
-        }
+        // Each goes out of every list it is in (its sid and email lists as
+        // well as the one it was found through), so dead slots do not pile up.
+        for (String slot : slots) if (cache.removeAndUnlist(slot)) removed++;
         return removed;
     }
 
@@ -669,7 +677,7 @@ public final class RelyingParty {
         SessionTokens cached = entry.tokens();
         if (fresh(cached)) return credentialsOf(cached);
         if (!text(cached.refreshToken())) {
-            cache.removeIfUnchanged(entry);
+            cache.removeIfUnchangedAndUnlist(entry);
             throw new OidcError("session", "the session's access token has expired and there is no refresh token");
         }
         Login previous = new Login();
@@ -689,7 +697,7 @@ public final class RelyingParty {
                     return credentialsOf(now.tokens());
                 }
             }
-            cache.removeIfUnchanged(entry);
+            cache.removeIfUnchangedAndUnlist(entry);
             throw new OidcError("session", "the session's refresh was refused: " + err.getMessage(), err, err.oauthError);
         }
         SessionTokens next = sessionTokens(refreshed);

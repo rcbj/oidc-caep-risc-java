@@ -377,7 +377,7 @@ class SignalsReceiverTest {
                 }
                 Map<String, Object> sets;
                 synchronized (stub.queue) { sets = new LinkedHashMap<>(stub.queue); }
-                json(exchange, 200, Map.of("sets", sets, "moreAvailable", false));
+                json(exchange, 200, Map.of("sets", sets, "moreAvailable", stub.moreAvailable));
                 return;
             }
             json(exchange, 404, Map.of("error", "not_found"));
@@ -446,6 +446,8 @@ class SignalsReceiverTest {
         volatile String base = "";
         volatile String authorization = "";
         volatile int created;
+        /** What a poll answers as moreAvailable. */
+        volatile boolean moreAvailable;
         final Map<String, String> queue = new LinkedHashMap<>();
         final List<String> acked = new CopyOnWriteArrayList<>();
         final Map<String, Object> errs = new LinkedHashMap<>();
