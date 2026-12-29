@@ -2,20 +2,15 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
-import org.bouncycastle.asn1.ASN1Integer;
+import com.iyasec.oidc.crypto.AlgorithmTable;
+import com.iyasec.oidc.crypto.SigningKey;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
-import org.bouncycastle.asn1.DERSequence;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.sec.SECObjectIdentifiers;
 import org.bouncycastle.asn1.x9.X9ECParameters;
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
-import org.bouncycastle.crypto.Digest;
-import org.bouncycastle.crypto.digests.SHA256Digest;
-import org.bouncycastle.crypto.digests.SHA384Digest;
-import org.bouncycastle.crypto.digests.SHA512Digest;
 import org.bouncycastle.crypto.ec.CustomNamedCurves;
-import org.bouncycastle.crypto.engines.RSABlindedEngine;
 import org.bouncycastle.crypto.generators.ECKeyPairGenerator;
 import org.bouncycastle.crypto.generators.MLDSAKeyPairGenerator;
 import org.bouncycastle.crypto.generators.RSAKeyPairGenerator;
@@ -29,8 +24,6 @@ import org.bouncycastle.crypto.params.Ed448PrivateKeyParameters;
 import org.bouncycastle.crypto.params.MLDSAKeyGenerationParameters;
 import org.bouncycastle.crypto.params.MLDSAParameters;
 import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters;
-import org.bouncycastle.crypto.params.ParametersWithContext;
-import org.bouncycastle.crypto.params.ParametersWithRandom;
 import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
@@ -39,13 +32,6 @@ import org.bouncycastle.crypto.params.SLHDSAParameters;
 import org.bouncycastle.crypto.params.SLHDSAPrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X448PrivateKeyParameters;
-import org.bouncycastle.crypto.signers.ECDSASigner;
-import org.bouncycastle.crypto.signers.Ed25519Signer;
-import org.bouncycastle.crypto.signers.Ed448Signer;
-import org.bouncycastle.crypto.signers.MLDSASigner;
-import org.bouncycastle.crypto.signers.PSSSigner;
-import org.bouncycastle.crypto.signers.RSADigestSigner;
-import org.bouncycastle.crypto.signers.SLHDSASigner;
 import org.bouncycastle.math.ec.ECPoint;
 import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 
@@ -130,6 +116,8 @@ public final class ClientKey {
     /** A composite in the -03 ECDSA layout (x||y, r||s) instead of -07. */
     private final boolean draft03;
     private final Map<String, Object> publicJwk;
+    /** This key as the providers see it ({@link AlgorithmTable} chooses which). */
+    private final SigningKey signingKey;
 
     private ClientKey(String type, String name, AsymmetricKeyParameter key, AsymmetricKeyParameter traditional, boolean draft03) {
         this.type = type;
@@ -138,6 +126,27 @@ public final class ClientKey {
         this.traditional = traditional;
         this.draft03 = draft03;
         this.publicJwk = java.util.Collections.unmodifiableMap(buildPublicJwk());
+        this.signingKey = new SigningKey() {
+            @Override
+            public Map<String, Object> privateJwk() {
+                return ClientKey.this.privateJwk();
+            }
+
+            @Override
+            public AsymmetricKeyParameter key() {
+                return ClientKey.this.key;
+            }
+
+            @Override
+            public AsymmetricKeyParameter traditional() {
+                return ClientKey.this.traditional;
+            }
+
+            @Override
+            public boolean draft03() {
+                return ClientKey.this.draft03;
+            }
+        };
     }
 
     /**
@@ -585,38 +594,7 @@ public final class ClientKey {
     public byte[] sign(String alg, byte[] input) {
         if (!algorithms().contains(alg)) throw new OidcError("config", alg + " does not fit " + describe());
         try {
-            switch (type) {
-                case "RSA": {
-                    Digest digest = digest(alg);
-                    org.bouncycastle.crypto.Signer signer = alg.startsWith("PS")
-                            ? new PSSSigner(new RSABlindedEngine(), digest, digest(alg), digest.getDigestSize())
-                            : new RSADigestSigner(digest);
-                    signer.init(true, new ParametersWithRandom(key, RANDOM));
-                    signer.update(input, 0, input.length);
-                    return signer.generateSignature();
-                }
-                case "EC":
-                    return ecdsa((ECPrivateKeyParameters) key, name, input, false);
-                case "OKP":
-                    return eddsa(key, input);
-                default:
-                    break;
-            }
-            if (key instanceof SLHDSAPrivateKeyParameters) {
-                SLHDSASigner signer = new SLHDSASigner();
-                signer.init(true, new ParametersWithRandom(key, RANDOM));
-                return signer.generateSignature(input);
-            }
-            if (traditional == null) return mlDsa((MLDSAPrivateKeyParameters) key, null, input);
-            byte[] message = JwsAlgorithms.compositeMessage(alg, input);
-            byte[] label = compositeLabel(alg);
-            byte[] first = mlDsa((MLDSAPrivateKeyParameters) key, label, message);
-            byte[] second = traditional instanceof ECPrivateKeyParameters ec
-                    ? ecdsa(ec, COMPOSITES.get(alg).traditional, message, !draft03)
-                    : eddsa(traditional, message);
-            byte[] out = Arrays.copyOf(first, first.length + second.length);
-            System.arraycopy(second, 0, out, first.length, second.length);
-            return out;
+            return AlgorithmTable.provider(AlgorithmTable.jws(alg)).sign(signingKey, alg, input);
         } catch (OidcError err) {
             throw err;
         } catch (Exception err) {
@@ -639,58 +617,6 @@ public final class ClientKey {
         String input = Codec.b64UrlEncode(Jsons.write(protectedHeader).getBytes(StandardCharsets.UTF_8))
                 + "." + Codec.b64UrlEncode(Jsons.write(payload).getBytes(StandardCharsets.UTF_8));
         return input + "." + Codec.b64UrlEncode(sign(alg, input.getBytes(StandardCharsets.US_ASCII)));
-    }
-
-    private static byte[] compositeLabel(String alg) {
-        String label = switch (alg) {
-            case "ML-DSA-44-ES256" -> "COMPSIG-MLDSA44-ECDSA-P256-SHA256";
-            case "ML-DSA-65-ES256" -> "COMPSIG-MLDSA65-ECDSA-P256-SHA512";
-            case "ML-DSA-65-ES384" -> "COMPSIG-MLDSA65-ECDSA-P384-SHA512";
-            case "ML-DSA-87-ES384" -> "COMPSIG-MLDSA87-ECDSA-P384-SHA512";
-            case "ML-DSA-44-Ed25519" -> "COMPSIG-MLDSA44-Ed25519-SHA512";
-            case "ML-DSA-65-Ed25519" -> "COMPSIG-MLDSA65-Ed25519-SHA512";
-            default -> "COMPSIG-MLDSA87-Ed448-SHAKE256";
-        };
-        return label.getBytes(StandardCharsets.US_ASCII);
-    }
-
-    private static byte[] mlDsa(MLDSAPrivateKeyParameters key, byte[] context, byte[] message) throws Exception {
-        MLDSASigner signer = new MLDSASigner();
-        org.bouncycastle.crypto.CipherParameters parameters = new ParametersWithRandom(key, RANDOM);
-        if (context != null) parameters = new ParametersWithContext(parameters, context);
-        signer.init(true, parameters);
-        signer.update(message, 0, message.length);
-        return signer.generateSignature();
-    }
-
-    private static byte[] eddsa(AsymmetricKeyParameter key, byte[] message) {
-        org.bouncycastle.crypto.Signer signer = key instanceof Ed25519PrivateKeyParameters ? new Ed25519Signer() : new Ed448Signer(new byte[0]);
-        signer.init(true, key);
-        signer.update(message, 0, message.length);
-        try {
-            return signer.generateSignature();
-        } catch (Exception err) {
-            throw new IllegalStateException(err);
-        }
-    }
-
-    /** ECDSA with the curve's hash (SHA-256/384/512; SHA-256 for secp256k1): r||s, or DER for a -07 composite. */
-    private static byte[] ecdsa(ECPrivateKeyParameters key, String curve, byte[] message, boolean der) throws Exception {
-        String hash = switch (curve) {
-            case "P-384" -> "SHA-384";
-            case "P-521" -> "SHA-512";
-            default -> "SHA-256";
-        };
-        byte[] digest = java.security.MessageDigest.getInstance(hash).digest(message);
-        ECDSASigner signer = new ECDSASigner();
-        signer.init(true, new ParametersWithRandom(key, RANDOM));
-        BigInteger[] rs = signer.generateSignature(digest);
-        if (der) return new DERSequence(new org.bouncycastle.asn1.ASN1Encodable[] {new ASN1Integer(rs[0]), new ASN1Integer(rs[1])}).getEncoded();
-        int size = fieldSize(curve);
-        byte[] out = new byte[2 * size];
-        System.arraycopy(fixed(rs[0], size), 0, out, 0, size);
-        System.arraycopy(fixed(rs[1], size), 0, out, size, size);
-        return out;
     }
 
     private Map<String, Object> buildPublicJwk() {
@@ -798,12 +724,6 @@ public final class ClientKey {
         if (modulus.bitLength() < MIN_RSA_BITS) {
             throw new OidcError("config", "the RSA signing key is " + modulus.bitLength() + " bits; at least " + MIN_RSA_BITS + " are required (3072 recommended)");
         }
-    }
-
-    private static Digest digest(String alg) {
-        if (alg.endsWith("384")) return new SHA384Digest();
-        if (alg.endsWith("512")) return new SHA512Digest();
-        return new SHA256Digest();
     }
 
     static int fieldSize(String crv) {

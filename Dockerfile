@@ -17,6 +17,8 @@ COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 COPY scripts scripts
 COPY demo/oidc.json demo/oidc.json
+# AlgorithmTableTest checks this page names the same provider as the algorithm table.
+COPY docs/algorithms.md docs/algorithms.md
 # The install script's own tests (scripts/test_*.py), with the HTTP layer stubbed.
 RUN python3 -B -m unittest discover -s scripts -p 'test_*.py'
 RUN mvn -B test

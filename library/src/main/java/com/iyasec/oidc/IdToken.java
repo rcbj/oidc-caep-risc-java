@@ -211,7 +211,7 @@ public final class IdToken {
         List<Map<String, Object>> keys = candidates(jwks, alg, kid);
         if (keys.isEmpty()) throw new OidcError("signature", "signature verification failed: no applicable key");
         for (Map<String, Object> jwk : keys) {
-            if (JwsAlgorithms.verify(jwk, alg, input, signature)) return true;
+            if (JwsAlgorithms.verifyCompact(jwk, alg, token)) return true;
         }
         return false;
     }

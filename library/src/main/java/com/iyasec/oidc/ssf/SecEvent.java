@@ -69,9 +69,8 @@ public final class SecEvent {
             Caught.error(err);
             throw new OidcError("signature", "the SET's signature is not base64url", err);
         }
-        byte[] data = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
         for (Map<String, Object> jwk : candidates) {
-            if (JwsAlgorithms.verify(jwk, alg, data, signature)) {
+            if (JwsAlgorithms.verifyCompact(jwk, alg, token)) {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("header", header);
                 out.put("payload", payload);

@@ -2,26 +2,18 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
+import com.iyasec.oidc.crypto.IyaJoseProvider;
+import com.iyasec.oidc.crypto.NimbusJoseProvider;
+
 import java.math.BigInteger;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
-import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
-import java.security.Signature;
-import java.security.interfaces.ECPrivateKey;
-import java.security.interfaces.ECPublicKey;
-import java.security.interfaces.EdECPrivateKey;
-import java.security.interfaces.RSAPrivateKey;
-import java.security.interfaces.RSAPublicKey;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
-import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.PSSParameterSpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
@@ -31,7 +23,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** JWS sign and verify. HMAC is used only when an ID token names it. */
+/**
+ * JWS sign and verify with JDK keys, and the table of the algorithms the library
+ * names. HMAC is used only when an ID token names it. RSA, ECDSA and HMAC run on Nimbus
+ * JOSE+JWT, Ed25519 on this library's own code ({@code crypto.AlgorithmTable}).
+ */
 public final class JwsCrypto {
     /** Every asymmetric algorithm this library verifies, in order of preference (JwsAlgorithms.ASYMMETRIC). */
     public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
@@ -156,19 +152,9 @@ public final class JwsCrypto {
     public static byte[] sign(PrivateKey key, String alg, byte[] input) {
         String[] spec = ALGS.get(alg);
         try {
-            if ("hmac".equals(spec[2])) return mac(spec[1], key.getEncoded(), input);
-            if ("RSA".equals(spec[0]) || "EC".equals(spec[0])) {
-                Signature signature = signature(spec, key instanceof ECPrivateKey ec ? ecSize(ec) : 0);
-                signature.initSign(key);
-                signature.update(input);
-                byte[] raw = signature.sign();
-                if ("EC".equals(spec[0])) return derToP1363(raw, ecSize((ECPrivateKey) key));
-                return raw;
-            }
-            Signature signature = Signature.getInstance("Ed25519");
-            signature.initSign(key);
-            signature.update(input);
-            return signature.sign();
+            if ("hmac".equals(spec[2])) return NimbusJoseProvider.signHmac(key.getEncoded(), alg, input);
+            if ("RSA".equals(spec[0]) || "EC".equals(spec[0])) return NimbusJoseProvider.signJdk(key, alg, input);
+            return IyaJoseProvider.signJdkEd25519(key, input);
         } catch (OidcError err) {
             throw err;
         } catch (Exception err) {
@@ -194,10 +180,10 @@ public final class JwsCrypto {
     /** Verifies an HMAC; false for a secret shorter than {@link #hmacMinimumKeyOctets}. */
     public static boolean verifyHmac(byte[] secret, String alg, byte[] input, byte[] signature) {
         String[] spec = ALGS.get(alg);
-        if (spec == null || !"hmac".equals(spec[2]) || secret == null) return false;
+        if (spec == null || !"hmac".equals(spec[2]) || secret == null || input == null || signature == null) return false;
         if (secret.length < hmacMinimumKeyOctets(alg)) return false;
         try {
-            return MessageDigest.isEqual(mac(spec[1], secret, input), signature);
+            return NimbusJoseProvider.verifyHmac(secret, alg, input, signature);
         } catch (Exception err) {
             Caught.warn(err);
             return false;
@@ -206,52 +192,14 @@ public final class JwsCrypto {
 
     private static boolean verifyAny(Object key, String alg, byte[] input, byte[] signature) {
         String[] spec = ALGS.get(alg);
-        if (spec == null || key == null || "hmac".equals(spec[2])) return false;
+        if (spec == null || key == null || "hmac".equals(spec[2]) || "verify-only".equals(spec[2])) return false;
         try {
-            if ("RSA".equals(spec[0])) {
-                Signature verifier = signature(spec, 0);
-                verifier.initVerify((PublicKey) key);
-                verifier.update(input);
-                return verifier.verify(signature);
-            }
-            if ("EC".equals(spec[0])) {
-                int size = ecSize((ECPublicKey) key);
-                if (signature.length != size * 2) return false;
-                byte[] der = p1363ToDer(signature, size);
-                Signature verifier = signature(spec, size);
-                verifier.initVerify((PublicKey) key);
-                verifier.update(input);
-                return verifier.verify(der);
-            }
-            Signature verifier = Signature.getInstance("Ed25519");
-            verifier.initVerify((PublicKey) key);
-            verifier.update(input);
-            return verifier.verify(signature);
-        } catch (GeneralSecurityException | IllegalArgumentException err) {
-            Caught.warn(err);
-            return false;
+            if ("RSA".equals(spec[0]) || "EC".equals(spec[0])) return NimbusJoseProvider.verifyJdk((PublicKey) key, alg, input, signature);
+            return IyaJoseProvider.verifyJdkEd25519((PublicKey) key, input, signature);
         } catch (Exception err) {
             Caught.warn(err);
             return false;
         }
-    }
-
-    private static Signature signature(String[] spec, int ecSize) throws GeneralSecurityException {
-        if ("pss".equals(spec[2])) {
-            Signature signature = Signature.getInstance("RSASSA-PSS");
-            int salt = MessageDigest.getInstance(spec[1]).getDigestLength();
-            signature.setParameter(new PSSParameterSpec(spec[1], "MGF1", new MGF1ParameterSpec(spec[1]), salt, 1));
-            return signature;
-        }
-        if ("EC".equals(spec[0])) return Signature.getInstance(spec[1].replace("-", "") + "withECDSA");
-        return Signature.getInstance(spec[1].replace("-", "") + "withRSA");
-    }
-
-    private static byte[] mac(String hash, byte[] secret, byte[] input) throws GeneralSecurityException {
-        Mac mac = Mac.getInstance("Hmac" + hash.replace("-", ""));
-        mac.init(new SecretKeySpec(secret, mac.getAlgorithm()));
-        mac.update(input);
-        return mac.doFinal();
     }
 
     private static PrivateKey readPkcs8(byte[] der) throws GeneralSecurityException {
@@ -268,81 +216,12 @@ public final class JwsCrypto {
         throw last;
     }
 
-    private static int ecSize(ECPrivateKey key) {
-        return (key.getParams().getCurve().getField().getFieldSize() + 7) / 8;
-    }
-
-    private static int ecSize(ECPublicKey key) {
-        return (key.getParams().getCurve().getField().getFieldSize() + 7) / 8;
-    }
-
     private static BigInteger uint(String value) {
         return new BigInteger(1, Codec.b64UrlDecode(value, "integer"));
     }
 
     private static String string(Object value) {
         return value instanceof String text ? text : null;
-    }
-
-    static byte[] p1363ToDer(byte[] signature, int size) {
-        byte[] r = Arrays.copyOfRange(signature, 0, size);
-        byte[] s = Arrays.copyOfRange(signature, size, size * 2);
-        byte[] rb = derInt(r);
-        byte[] sb = derInt(s);
-        int len = rb.length + sb.length;
-        byte[] out = new byte[2 + len];
-        out[0] = 0x30;
-        out[1] = (byte) len;
-        System.arraycopy(rb, 0, out, 2, rb.length);
-        System.arraycopy(sb, 0, out, 2 + rb.length, sb.length);
-        return out;
-    }
-
-    static byte[] derToP1363(byte[] der, int size) {
-        int pos = 2;
-        if ((der[1] & 0x80) != 0) pos = 2 + (der[1] & 0x7f);
-        int[] r = readDerInt(der, pos);
-        int[] s = readDerInt(der, r[1]);
-        byte[] out = new byte[size * 2];
-        writeFixed(out, 0, der, r[0], r[1] - r[0] - unused(der, r), size);
-        writeFixed(out, size, der, s[0], s[1] - s[0], size);
-        return out;
-    }
-
-    private static void writeFixed(byte[] out, int at, byte[] der, int start, int len, int size) {
-        int from = start;
-        int n = len;
-        if (n > 0 && der[from] == 0) {
-            from++;
-            n--;
-        }
-        if (n > size) n = size;
-        System.arraycopy(der, from, out, at + (size - n), n);
-    }
-
-    private static int unused(byte[] der, int[] span) {
-        return 0;
-    }
-
-    /** Returns [contentStart, nextPos]. */
-    private static int[] readDerInt(byte[] der, int pos) {
-        if (der[pos] != 0x02) throw new IllegalArgumentException("DER");
-        int len = der[pos + 1] & 0xff;
-        int start = pos + 2;
-        if ((der[pos + 1] & 0x80) != 0) throw new IllegalArgumentException("DER length");
-        return new int[] {start, start + len};
-    }
-
-    private static byte[] derInt(byte[] magnitude) {
-        int i = 0;
-        while (i < magnitude.length - 1 && magnitude[i] == 0) i++;
-        boolean pad = (magnitude[i] & 0x80) != 0;
-        int n = magnitude.length - i;
-        byte[] out = new byte[2 + n + (pad ? 1 : 0)];
-        out[0] = 0x02;
-        out[1] = (byte) (n + (pad ? 1 : 0));
-        System.arraycopy(magnitude, i, out, pad ? 3 : 2, n);
-        return out;
     }
 
     public static Set<String> algorithms() {

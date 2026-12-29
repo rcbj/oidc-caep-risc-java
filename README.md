@@ -1,6 +1,6 @@
 # oidc-caep-risc
 
-A confidential OpenID Connect relying party for a traditional Java application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. JSON Web Signature and JWE use the JDK (JCA) and Bouncy Castle's lightweight API ([signature algorithms](docs/algorithms.md#signature-algorithms), [encryption algorithms](docs/algorithms.md#encryption-algorithms)). This library does not wrap an OpenID Connect framework.
+A confidential OpenID Connect relying party for a traditional Java application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. JSON Web Signature and JWE use Nimbus JOSE+JWT where a released version supports the algorithm, and this library's own code on Bouncy Castle's lightweight API for the post-quantum and other algorithms it does not support yet; [signature algorithms](docs/algorithms.md#signature-algorithms) and [encryption algorithms](docs/algorithms.md#encryption-algorithms) name the provider of each. This library does not wrap an OpenID Connect framework.
 
 JSON configuration keys are the same names the Node library `oidc-caep-risc-nodejs` reads. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -8,7 +8,7 @@ The license is MIT. `develop` may be ahead of `main`. A pull request merged into
 
 ## Usage
 
-Java 17. Group `com.iyasec`, artifact `oidc-caep-risc`, version `0.2.0`.
+Java 17. Group `com.iyasec`, artifact `oidc-caep-risc`, version `0.3.0`.
 
 ```java
 RelyingParty rp = RelyingParty.fromFile("oidc.json");
