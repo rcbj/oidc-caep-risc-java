@@ -16,6 +16,7 @@ import com.iyasec.pep.key.SigningKey;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -58,7 +59,7 @@ public final class SignalsReceiver {
     private volatile List<Map<String, Object>> keys = List.of();
     private volatile long keysAt;
     private volatile boolean running;
-    private final List<String> ack = new ArrayList<>();
+    private final Set<String> ack = new LinkedHashSet<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Map<String, List<Consumer<Map<String, Object>>>> handlers = new ConcurrentHashMap<>();
     /** Held by start() and stop(), so two starts make one stream and one poll loop. */
@@ -205,6 +206,16 @@ public final class SignalsReceiver {
         }
     }
 
+    /**
+     * Whether the poll loop is running: true from {@link #start()} until {@link #stop()},
+     * an interrupt of the loop, or a {@link VirtualMachineError} in a poll.
+     *
+     * @return true while the receiver polls
+     */
+    public boolean isRunning() {
+        return running;
+    }
+
     /** The smallest poll interval a receiver accepts, in milliseconds. */
     public static final long MIN_POLL_INTERVAL_MS = 1;
 
@@ -224,24 +235,39 @@ public final class SignalsReceiver {
             if (inflight == null || inflight.done.isDone()) {
                 inflight = new Inflight();
                 Inflight mine = inflight;
-                Thread worker = new Thread(() -> {
-                    try {
-                        boolean more = pollNow();
-                        mine.done.complete(more);
-                        reportPep(pepStream);
-                    } catch (Throwable err) {
-                        // Anything at all, a checked exception thrown sneakily by a handler
-                        // included: the waiters get it first, whatever reporting it does next.
-                        mine.done.completeExceptionally(err);
-                        Caught.error(err);
-                        reportPep(EventStream.DOWN);
-                        if (err instanceof VirtualMachineError vm) throw vm;
-                    } finally {
-                        if (!mine.done.isDone()) mine.done.completeExceptionally(new OidcError("ssf", "the poll ended without an answer"));
-                    }
-                }, "ssf-poll-once");
-                worker.setDaemon(true);
-                worker.start();
+                try {
+                    Thread worker = new Thread(() -> {
+                        try {
+                            boolean more = pollNow();
+                            mine.done.complete(more);
+                            reportPep(pepStream);
+                        } catch (VirtualMachineError err) {
+                            // The receiver stops: running false, the stream down, then the
+                            // original error to every waiter and out of this thread.
+                            running = false;
+                            reportPep(EventStream.DOWN);
+                            mine.done.completeExceptionally(err);
+                            Caught.error(err);
+                            throw err;
+                        } catch (Throwable err) {
+                            // Anything else, a checked exception thrown sneakily included:
+                            // the waiters get it first, whatever reporting it does next.
+                            mine.done.completeExceptionally(err);
+                            Caught.error(err);
+                            reportPep(EventStream.DOWN);
+                        } finally {
+                            if (!mine.done.isDone()) mine.done.completeExceptionally(new OidcError("ssf", "the poll ended without an answer"));
+                        }
+                    }, "ssf-poll-once");
+                    worker.setDaemon(true);
+                    worker.start();
+                } catch (Throwable err) {
+                    // No worker runs this poll: nobody may wait on it.
+                    mine.done.completeExceptionally(err);
+                    inflight = null;
+                    Caught.error(err);
+                    throw err;
+                }
             }
             current = inflight;
         }
@@ -264,8 +290,8 @@ public final class SignalsReceiver {
             } catch (VirtualMachineError err) {
                 // The one kind the loop does not survive: stop, say so, and let it through.
                 running = false;
-                Caught.error(err);
                 reportPep(EventStream.DOWN);
+                Caught.error(err);
                 log.error("ssf: the poll loop stopped: " + err);
                 throw err;
             } catch (Throwable err) {
@@ -279,6 +305,9 @@ public final class SignalsReceiver {
             try {
                 Thread.sleep(delay);
             } catch (InterruptedException err) {
+                Thread.currentThread().interrupt();
+                running = false;
+                reportPep(EventStream.DOWN);
                 Caught.warn(err);
                 return;
             } catch (RuntimeException err) {
@@ -326,6 +355,7 @@ public final class SignalsReceiver {
                 handle(jti, String.valueOf(entry.getValue()));
                 synchronized (ack) {
                     ack.add(jti);
+                    errs.remove(jti);
                 }
             } catch (VirtualMachineError err) {
                 throw err;
@@ -337,7 +367,7 @@ public final class SignalsReceiver {
                 problem.put("err", code);
                 problem.put("description", String.valueOf(err.getMessage() == null ? err : err.getMessage()));
                 synchronized (ack) {
-                    errs.put(jti, problem);
+                    if (!ack.contains(jti)) errs.put(jti, problem);
                 }
             }
         }
@@ -346,11 +376,13 @@ public final class SignalsReceiver {
 
     private void restore(List<String> pendingAck, Map<String, Object> pendingErrs) {
         synchronized (ack) {
-            List<String> newer = new ArrayList<>(pendingAck);
+            Set<String> newer = new LinkedHashSet<>(pendingAck);
             newer.addAll(ack);
             ack.clear();
             ack.addAll(newer);
-            pendingErrs.forEach(errs::putIfAbsent);
+            pendingErrs.forEach((jti, problem) -> {
+                if (!ack.contains(jti)) errs.putIfAbsent(jti, problem);
+            });
         }
     }
 
