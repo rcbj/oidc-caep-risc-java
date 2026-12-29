@@ -44,16 +44,24 @@ public final class RelyingParty {
     private final Object clientCredentialsLock = new Object();
     private final Dpop dpop;
     private final Pep pep;
-    private volatile SessionStore sessions = new MemorySessionStore();
     /**
-     * Locks for the session cache, chosen by the session identifier. A
-     * refresh, a sign-in that stores tokens and {@link #removeSession} all
-     * take the session's lock, so a refresh that is running when the session
-     * ends cannot put its tokens back. A fixed set of locks has no lifetime
-     * to manage: a per-session lock object that is dropped on sign-out lets
-     * the next caller lock a different object.
+     * The session token cache (docs/token-cache.md): the store, its key
+     * provider and the lifetimes, published whole so a request thread never
+     * sees a store with another store's key.
      */
-    private final Object[] sessionLocks = newLocks(64);
+    private volatile SessionCache sessions;
+    /** {@code tokenCache.idleTimeoutSec} and {@code tokenCache.absoluteLifetimeSec}. */
+    private final long cacheIdleSec;
+    private final long cacheAbsoluteSec;
+    private volatile java.util.function.LongSupplier cacheClock = System::currentTimeMillis;
+    /**
+     * The refresh in progress for each session slot, so concurrent callers
+     * in this process share one refresh and its result. An entry lives only
+     * while its refresh runs.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Credentials>> refreshing =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final System.Logger LOG = System.getLogger(RelyingParty.class.getName());
 
     private RelyingParty(Map<String, Object> config, Map<String, Object> metadata, ClientKey key, String assertionAlg, Dpop dpop, Pep pep) {
         this.config = config;
@@ -65,6 +73,10 @@ public final class RelyingParty {
         this.decryptionKeys = keys;
         this.dpop = dpop;
         this.pep = pep;
+        Map<String, Object> cache = Jsons.map(config.get("tokenCache"));
+        this.cacheIdleSec = cacheSeconds(cache, "idleTimeoutSec", Config.CACHE_IDLE_SEC);
+        this.cacheAbsoluteSec = cacheSeconds(cache, "absoluteLifetimeSec", Config.CACHE_ABSOLUTE_SEC);
+        this.sessions = cacheOver(new MemorySessionStore(), CacheKeyProvider.random());
         this.algorithms = Discovery.idTokenAlgorithms(list(metadata.get("id_token_signing_alg_values_supported")),
                 config.get("idTokenSignedResponseAlg") == null ? null : String.valueOf(config.get("idTokenSignedResponseAlg")),
                 strings(config.get("idTokenSigningAlgs")));
@@ -229,8 +241,9 @@ public final class RelyingParty {
     /** The sign-in kept under a session, from its tokens, or null when there is none. */
     private Login sessionLogin(String sessionId) {
         if (!text(sessionId)) return null;
-        SessionTokens cached = sessions.get(sessionId);
-        if (cached == null) return null;
+        SessionCache.Entry entry = sessions.read(sessionId);
+        if (entry == null) return null;
+        SessionTokens cached = entry.tokens();
         Map<String, Object> claims;
         try {
             claims = new LinkedHashMap<>(IdToken.payload(cached.idToken()));
@@ -305,20 +318,120 @@ public final class RelyingParty {
      * @return the store
      */
     public SessionStore sessionStore() {
-        return sessions;
+        return sessions.store;
     }
 
     /**
      * Replaces the sign-in token cache's store, for example with one shared
      * by several processes. Sessions in the earlier store are not copied.
      *
+     * <p>A {@link MemorySessionStore} is sealed under a new random key, as
+     * the default store is. Any other store has no key: its entries are
+     * kept as before, unsealed, and one warning names
+     * {@link #sessionStore(SessionStore, CacheKeyProvider)}, which seals
+     * them (docs/token-cache.md).
+     *
      * @param store the new store
      * @return this relying party
      */
     public RelyingParty sessionStore(SessionStore store) {
         if (store == null) throw new OidcError("config", "the session store must not be null");
-        this.sessions = store;
+        if (store instanceof MemorySessionStore) return sessionStore(store, CacheKeyProvider.random());
+        LOG.log(System.Logger.Level.WARNING, "the session store " + store.getClass().getName()
+                + " has no key provider, so its entries are not encrypted;"
+                + " use RelyingParty.sessionStore(store, CacheKeyProvider) to seal them (docs/token-cache.md)");
+        this.sessions = cacheOver(store, null);
         return this;
+    }
+
+    /**
+     * Replaces the sign-in token cache's store and seals every entry under
+     * {@code keys}. Processes that share the store share the provider (the
+     * same keys and index key). An entry that does not open under it,
+     * including one written unsealed before, is no session: it is removed
+     * and the person signs in again.
+     *
+     * @param store the new store
+     * @param keys the key provider, or null to keep entries unsealed
+     * @return this relying party
+     */
+    public RelyingParty sessionStore(SessionStore store, CacheKeyProvider keys) {
+        if (store == null) throw new OidcError("config", "the session store must not be null");
+        this.sessions = cacheOver(store, keys);
+        return this;
+    }
+
+    /**
+     * The tokens cached for a session, opened and checked against the
+     * lifetimes, or null when there are none (signed out, revoked, expired,
+     * or an entry that does not open). A read may write {@code lastUsedAt}
+     * back. The store itself holds slots and sealed entries, so read the
+     * cache through this, never through {@link #sessionStore()}.
+     *
+     * @param sessionId the session identifier
+     * @return the tokens, or null
+     */
+    public SessionTokens sessionTokens(String sessionId) {
+        if (!text(sessionId)) return null;
+        SessionCache.Entry entry = sessions.read(sessionId);
+        return entry == null ? null : entry.tokens();
+    }
+
+    /**
+     * Keeps tokens obtained outside {@link #complete} under a session, for
+     * example when moving sessions from an earlier store: they are sealed,
+     * slotted and timed like a sign-in's, and indexed by their subject.
+     *
+     * @param sessionId the session identifier
+     * @param tokens the tokens
+     */
+    public void storeSession(String sessionId, SessionTokens tokens) {
+        if (!text(sessionId) || tokens == null) throw new OidcError("session", "a session needs an identifier and tokens");
+        SessionCache cache = sessions;
+        String slot = cache.write(sessionId, tokens, null, null);
+        if (Config.signalsOn(config.get("signals"))) cache.index(SessionCache.NS_SUBJECT, tokens.subject(), slot);
+    }
+
+    /** For tests: the clock the cache's lifetimes are measured with. */
+    RelyingParty cacheClock(java.util.function.LongSupplier clock) {
+        this.cacheClock = clock;
+        this.sessions = cacheOver(sessions.store, sessions.keys);
+        return this;
+    }
+
+    private SessionCache cacheOver(SessionStore store, CacheKeyProvider keys) {
+        java.util.function.LongSupplier clock = () -> cacheClock.getAsLong();
+        return new SessionCache(store, keys, cacheIdleSec, cacheAbsoluteSec, clock);
+    }
+
+    private static long cacheSeconds(Map<String, Object> cache, String name, long fallback) {
+        return cache != null && cache.get(name) instanceof Number n ? n.longValue() : fallback;
+    }
+
+    /**
+     * Removes every cached session of a person, or of one provider session:
+     * what a Shared Signals receiver given {@code .relyingParty(this)} calls
+     * for an event that revokes them (docs/token-cache.md). It goes through
+     * the store, so a session signed in through another process sharing it
+     * is removed too.
+     *
+     * @param subject the person's {@code sub}, or null
+     * @param sid the provider session ({@code sid}), or null
+     * @param email the person's email, or null; used only when {@code subject} is null
+     * @return how many cached sessions were removed
+     */
+    public int revokeCachedSessions(String subject, String sid, String email) {
+        SessionCache cache = sessions;
+        java.util.Set<String> slots = new java.util.LinkedHashSet<>();
+        if (text(sid)) slots.addAll(cache.indexed(SessionCache.NS_SID, sid));
+        if (text(subject)) slots.addAll(cache.indexed(SessionCache.NS_SUBJECT, subject));
+        else if (text(email)) slots.addAll(cache.indexed(SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)));
+        int removed = 0;
+        for (String slot : slots) {
+            if (cache.store.get(slot) != null) removed++;
+            cache.removeSlot(slot);
+        }
+        return removed;
     }
 
     public Map<String, String> tls() {
@@ -456,20 +569,17 @@ public final class RelyingParty {
         }
         Login login = loginFrom(tokens, claims);
         login.sessionId = text(sessionId) ? sessionId : Codec.randomToken();
-        synchronized (sessionLock(login.sessionId)) {
-            sessions.put(login.sessionId, sessionTokens(login));
+        SessionCache cache = sessions;
+        String email = login.email == null ? null : login.email.toLowerCase(java.util.Locale.ROOT);
+        String slot = cache.write(login.sessionId, sessionTokens(login), login.sid, email);
+        if (Config.signalsOn(config.get("signals"))) {
+            // The index a Shared Signals event is matched against, in the
+            // store, so whichever process receives the event finds it.
+            cache.index(SessionCache.NS_SUBJECT, login.subject, slot);
+            cache.index(SessionCache.NS_SID, login.sid, slot);
+            cache.index(SessionCache.NS_EMAIL, email, slot);
         }
         return login;
-    }
-
-    private static Object[] newLocks(int count) {
-        Object[] locks = new Object[count];
-        for (int i = 0; i < count; i++) locks[i] = new Object();
-        return locks;
-    }
-
-    private Object sessionLock(String sessionId) {
-        return sessionLocks[Math.floorMod(sessionId.hashCode(), sessionLocks.length)];
     }
 
     /**
@@ -484,54 +594,95 @@ public final class RelyingParty {
      */
     public Credentials sessionAccessToken(String sessionId) {
         if (!text(sessionId)) throw new OidcError("session", "there is no session identifier");
-        synchronized (sessionLock(sessionId)) {
-            SessionTokens cached = sessions.get(sessionId);
-            if (cached == null) {
-                throw new OidcError("session", "there are no tokens for this session");
-            }
-            long now = System.currentTimeMillis();
-            if (cached.expiresAt() == 0 || cached.expiresAt() - now > SESSION_TOKEN_MARGIN_MS) return credentialsOf(cached);
-            if (!text(cached.refreshToken())) {
-                removeSession(sessionId);
-                throw new OidcError("session", "the session's access token has expired and there is no refresh token");
-            }
-            Login previous = new Login();
-            previous.subject = cached.subject();
-            previous.idToken = cached.idToken();
-            previous.claims = new LinkedHashMap<>(Map.of("sub", cached.subject()));
-            Login refreshed;
-            try {
-                refreshed = refresh(cached.refreshToken(), previous);
-            } catch (OidcError err) {
-                Caught.error(err);
-                removeSession(sessionId);
-                throw new OidcError("session", "the session's refresh was refused: " + err.getMessage(), err, err.oauthError);
-            }
-            SessionTokens next = sessionTokens(refreshed);
-            // removeSession() takes this lock, so the session cannot end while
-            // the refresh runs; the check guards a store that something else
-            // (another process sharing it) emptied meanwhile.
-            if (sessions.get(sessionId) == null) {
-                throw new OidcError("session", "the session ended while its tokens were refreshed");
-            }
-            sessions.put(sessionId, next);
-            return credentialsOf(next);
+        SessionCache cache = sessions;
+        SessionCache.Entry entry = cache.read(sessionId);
+        if (entry == null) throw new OidcError("session", "there are no tokens for this session");
+        if (fresh(entry.tokens())) return credentialsOf(entry.tokens());
+        // Single-flight: the first caller refreshes, the others wait for its
+        // answer. A caller that arrives just after it finished starts a new
+        // one, which finds the fresh entry on its re-read and asks nothing.
+        java.util.concurrent.CompletableFuture<Credentials> mine = new java.util.concurrent.CompletableFuture<>();
+        java.util.concurrent.CompletableFuture<Credentials> running = refreshing.putIfAbsent(entry.slot(), mine);
+        if (running != null) return awaitRefresh(running);
+        try {
+            Credentials out = refreshSession(cache, sessionId);
+            mine.complete(out);
+            return out;
+        } catch (RuntimeException err) {
+            mine.completeExceptionally(err);
+            throw err;
+        } finally {
+            refreshing.remove(entry.slot(), mine);
         }
+    }
+
+    private static Credentials awaitRefresh(java.util.concurrent.CompletableFuture<Credentials> running) {
+        try {
+            return running.join();
+        } catch (java.util.concurrent.CompletionException err) {
+            if (err.getCause() instanceof OidcError oidc) {
+                throw new OidcError(oidc.code, oidc.getMessage(), oidc, oidc.oauthError);
+            }
+            throw new OidcError("session", "the session's refresh failed", err.getCause());
+        }
+    }
+
+    private static boolean fresh(SessionTokens tokens) {
+        return tokens.expiresAt() == 0 || tokens.expiresAt() - System.currentTimeMillis() > SESSION_TOKEN_MARGIN_MS;
+    }
+
+    /**
+     * One refresh of a session, written back by compare-and-set against the
+     * entry it read: a session removed meanwhile (signed out, revoked) stays
+     * removed, and a rotation by another process wins over this one.
+     */
+    private Credentials refreshSession(SessionCache cache, String sessionId) {
+        SessionCache.Entry entry = cache.read(sessionId);
+        if (entry == null) throw new OidcError("session", "there are no tokens for this session");
+        SessionTokens cached = entry.tokens();
+        if (fresh(cached)) return credentialsOf(cached);
+        if (!text(cached.refreshToken())) {
+            cache.removeIfUnchanged(entry);
+            throw new OidcError("session", "the session's access token has expired and there is no refresh token");
+        }
+        Login previous = new Login();
+        previous.subject = cached.subject();
+        previous.idToken = cached.idToken();
+        previous.claims = new LinkedHashMap<>(Map.of("sub", cached.subject()));
+        Login refreshed;
+        try {
+            refreshed = refresh(cached.refreshToken(), previous);
+        } catch (OidcError err) {
+            Caught.error(err);
+            if ("invalid_grant".equals(err.oauthError)) {
+                // Our refresh token may already have been rotated by another
+                // process sharing the store: use what it wrote.
+                SessionCache.Entry now = cache.read(sessionId);
+                if (now != null && !now.stored().equals(entry.stored()) && fresh(now.tokens())) {
+                    return credentialsOf(now.tokens());
+                }
+            }
+            cache.removeIfUnchanged(entry);
+            throw new OidcError("session", "the session's refresh was refused: " + err.getMessage(), err, err.oauthError);
+        }
+        SessionTokens next = sessionTokens(refreshed);
+        if (cache.replace(entry, next)) return credentialsOf(next);
+        SessionCache.Entry now = cache.read(sessionId);
+        if (now == null) throw new OidcError("session", "the session ended while its tokens were refreshed");
+        if (fresh(now.tokens())) return credentialsOf(now.tokens());
+        throw new OidcError("session", "the session changed while its tokens were refreshed");
     }
 
     /**
      * Removes a session's tokens from the cache: on sign-out, and when a CAEP
-     * {@code session-revoked} event ends the session.
+     * {@code session-revoked} event ends the session. A refresh running at
+     * the same time cannot put them back: it writes by compare-and-set.
      *
      * @param sessionId the session identifier
      */
     public void removeSession(String sessionId) {
         if (!text(sessionId)) return;
-        // The refresh's lock: a refresh in progress finishes (or fails) first,
-        // and then this removal wins.
-        synchronized (sessionLock(sessionId)) {
-            sessions.remove(sessionId);
-        }
+        sessions.remove(sessionId);
     }
 
     private static SessionTokens sessionTokens(Login login) {
@@ -979,6 +1130,12 @@ public final class RelyingParty {
         public String expectedSub;
         /** The requested {@code acr_values} (space-separated), or null; the ID token's {@code acr} must be one of them. */
         public String acrValues;
+
+        /** Never prints the state, nonce or code verifier. */
+        @Override
+        public String toString() {
+            return "Transaction[redirectUri=" + redirectUri + ", state=<redacted>, nonce=<redacted>, codeVerifier=<redacted>]";
+        }
     }
 
     public static class AuthorizeOptions {
@@ -1009,6 +1166,15 @@ public final class RelyingParty {
         public String refreshToken;
         public Date expiresAt;
         public String scope;
+
+        /** Never prints a token or the session handle. */
+        @Override
+        public String toString() {
+            return "Login[subject=" + subject + ", issuer=" + issuer + ", tokenType=" + tokenType
+                    + ", accessToken=" + Redact.of(accessToken) + ", idToken=" + Redact.of(idToken)
+                    + ", refreshToken=" + Redact.of(refreshToken) + ", sessionId=" + Redact.of(sessionId)
+                    + ", expiresAt=" + expiresAt + ", scope=" + scope + "]";
+        }
     }
 
     public static class Credentials {
@@ -1016,7 +1182,24 @@ public final class RelyingParty {
         public String tokenType;
         public Date expiresAt;
         public String scope;
+
+        /** Never prints the access token. */
+        @Override
+        public String toString() {
+            return "Credentials[tokenType=" + tokenType + ", accessToken=" + Redact.of(accessToken)
+                    + ", expiresAt=" + expiresAt + ", scope=" + scope + "]";
+        }
     }
 
-    private record CachedCredentials(String scope, Credentials token, long until) {}
+    private record CachedCredentials(String scope, Credentials token, long until) {
+        @Override
+        public String toString() {
+            return "CachedCredentials[scope=" + scope + ", token=" + token + ", until=" + until + "]";
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "RelyingParty[issuer=" + metadata.get("issuer") + ", clientId=" + config.get("clientId") + "]";
+    }
 }

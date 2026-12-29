@@ -1,0 +1,452 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+package com.iyasec.oidc;
+
+import com.iyasec.oidc.ssf.Events;
+import com.iyasec.oidc.ssf.SignalsReceiver;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** docs/token-cache.md, against the stub provider of {@link RelyingPartyTest} and the stub transmitter of {@link SignalsReceiverTest}. */
+class TokenCacheTest {
+    @BeforeAll
+    static void up() throws Exception {
+        ConcurrencyRelyingPartyTest.up();
+        SignalsReceiverTest.up();
+    }
+
+    @AfterAll
+    static void down() {
+        ConcurrencyRelyingPartyTest.down();
+        SignalsReceiverTest.down();
+    }
+
+    @AfterEach
+    void reset() {
+        RelyingPartyTest.stub.reset();
+    }
+
+    /** A store an application might plug in: a map it can be inspected through. */
+    static final class AppStore implements SessionStore {
+        final Map<String, SessionTokens> map = new ConcurrentHashMap<>();
+
+        public SessionTokens get(String slot) {
+            return map.get(slot);
+        }
+
+        public void put(String slot, SessionTokens tokens) {
+            map.put(slot, tokens);
+        }
+
+        public void remove(String slot) {
+            map.remove(slot);
+        }
+    }
+
+    static RelyingParty.Login signInAs(RelyingParty rp, String user, String sessionId) throws Exception {
+        return ConcurrencyRelyingPartyTest.signInAs(rp, user, sessionId);
+    }
+
+    static CacheKeyProvider sharedKeys(String kid, byte seal, byte index) {
+        byte[] key = new byte[32];
+        byte[] idx = new byte[32];
+        java.util.Arrays.fill(key, seal);
+        java.util.Arrays.fill(idx, index);
+        return CacheKeyProvider.of(Map.of(kid, key), kid, idx);
+    }
+
+    @Test
+    void theDefaultStoreHoldsOnlySealedEntriesUnderHashedSlots() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        MemorySessionStore store = (MemorySessionStore) rp.sessionStore();
+        RelyingParty.Login login = signInAs(rp, "sealed-user", "app-session-sealed");
+        assertTrue(store.size() >= 1);
+        assertNull(store.get("app-session-sealed"), "the raw session id is not a slot");
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "app-session-sealed");
+        assertNull(store.get(slot), "a slot is keyed, not a plain hash, when there is a key");
+        SessionTokens opened = rp.sessionTokens("app-session-sealed");
+        assertEquals(login.accessToken, opened.accessToken());
+        assertEquals(login.refreshToken, opened.refreshToken());
+        assertTrue(opened.createdAt() > 0);
+        assertTrue(opened.lastUsedAt() > 0);
+        assertEquals(login.accessToken, rp.sessionAccessToken("app-session-sealed").accessToken);
+        // Nothing the store holds carries a token in clear.
+        RelyingParty other = RelyingParty.create(RelyingPartyTest.config());
+        assertNull(other.sessionTokens("app-session-sealed"), "another relying party's random key opens nothing");
+    }
+
+    @Test
+    void anAppStoreWithNoKeyKeepsWorkingUnsealedUnderHashedSlots() throws Exception {
+        AppStore store = new AppStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store);
+        RelyingParty.Login login = signInAs(rp, "plain-user", "plain-session");
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "plain-session");
+        assertNotNull(store.map.get(slot), "SHA-256 slot with no provider");
+        assertFalse(store.map.containsKey("plain-session"));
+        assertEquals(login.accessToken, store.map.get(slot).accessToken(), "unsealed, as before");
+        assertEquals(login.accessToken, rp.sessionAccessToken("plain-session").accessToken);
+        rp.removeSession("plain-session");
+        assertTrue(store.map.isEmpty(), "sign-out also empties the index entries: " + store.map.keySet());
+    }
+
+    @Test
+    void anAppStoreWithAKeyIsSealedAndSharedAndRotates() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider v1 = sharedKeys("v1", (byte) 1, (byte) 9);
+        RelyingParty a = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, v1);
+        RelyingParty b = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, v1);
+        RelyingParty.Login login = signInAs(a, "shared-user", "shared-session");
+        for (SessionTokens held : store.map.values()) {
+            assertTrue(held.isSealed());
+            assertFalse(held.accessToken().contains(login.accessToken));
+            assertFalse(held.accessToken().contains(login.refreshToken));
+            assertFalse(held.accessToken().contains("shared-user"));
+        }
+        assertEquals(login.accessToken, b.sessionTokens("shared-session").accessToken(), "another process reads it");
+        // Rotation: v2 writes, v1 still reads; the index key stays.
+        byte[] k1 = new byte[32];
+        byte[] k2 = new byte[32];
+        byte[] idx = new byte[32];
+        java.util.Arrays.fill(k1, (byte) 1);
+        java.util.Arrays.fill(k2, (byte) 2);
+        java.util.Arrays.fill(idx, (byte) 9);
+        CacheKeyProvider v2 = CacheKeyProvider.of(Map.of("v1", k1, "v2", k2), "v2", idx);
+        RelyingParty c = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, v2);
+        assertEquals(login.accessToken, c.sessionTokens("shared-session").accessToken(), "an entry sealed under v1 opens");
+        signInAs(c, "rotated-user", "rotated-session");
+        assertNotNull(c.sessionTokens("rotated-session"));
+        assertNull(a.sessionTokens("rotated-session"), "v1 alone cannot open a v2 entry, and it is no session");
+        // A provider with another index key finds no slot at all.
+        RelyingParty d = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("v1", (byte) 1, (byte) 8));
+        assertNull(d.sessionTokens("shared-session"));
+    }
+
+    @Test
+    void anEntryThatDoesNotOpenIsNoSessionAndIsRemoved() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider keys = sharedKeys("k", (byte) 3, (byte) 4);
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        signInAs(rp, "tamper-user", "tamper-session");
+        String slot = CacheSeal.slot(keys, SessionCache.NS_SESSION, "tamper-session");
+        SessionTokens sealed = store.map.get(slot);
+        Map<String, Object> envelope = Jsons.map(Jsons.read(sealed.accessToken()));
+        byte[] ct = Codec.b64UrlDecode(String.valueOf(envelope.get("ct")), "ct");
+        ct[0] ^= 1;
+        envelope.put("ct", Codec.b64UrlEncode(ct));
+        store.map.put(slot, SessionTokens.sealed(Jsons.write(envelope)));
+        assertNull(rp.sessionTokens("tamper-session"));
+        assertNull(store.map.get(slot), "a changed entry is deleted");
+        assertThrows(OidcError.class, () -> rp.sessionAccessToken("tamper-session"));
+
+        // An envelope moved to another slot does not open there.
+        signInAs(rp, "move-a", "move-a");
+        signInAs(rp, "move-b", "move-b");
+        String slotA = CacheSeal.slot(keys, SessionCache.NS_SESSION, "move-a");
+        String slotB = CacheSeal.slot(keys, SessionCache.NS_SESSION, "move-b");
+        store.map.put(slotB, store.map.get(slotA));
+        assertNull(rp.sessionTokens("move-b"));
+
+        // A plaintext entry written before the key was configured is no session.
+        store.map.put(CacheSeal.slot(keys, SessionCache.NS_SESSION, "legacy"),
+                new SessionTokens("legacy-user", "at", "Bearer", "rt", "it", 0, "openid"));
+        assertNull(rp.sessionTokens("legacy"));
+        assertNull(store.map.get(CacheSeal.slot(keys, SessionCache.NS_SESSION, "legacy")));
+    }
+
+    @Test
+    void theLifetimesAreCheckedAtRead() throws Exception {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        Map<String, Object> config = RelyingPartyTest.config();
+        config.put("tokenCache", Map.of("idleTimeoutSec", 600, "absoluteLifetimeSec", 3600));
+        RelyingParty rp = RelyingParty.create(config).cacheClock(clock::get);
+        signInAs(rp, "idle-user", "idle");
+        clock.addAndGet(599_000);
+        assertNotNull(rp.sessionTokens("idle"), "used within the idle timeout");
+        clock.addAndGet(599_000);
+        assertNotNull(rp.sessionTokens("idle"), "the read above moved lastUsedAt");
+        clock.addAndGet(601_000);
+        assertNull(rp.sessionTokens("idle"), "idle for longer than the timeout");
+        assertThrows(OidcError.class, () -> rp.sessionAccessToken("idle"));
+
+        signInAs(rp, "absolute-user", "absolute");
+        for (int i = 0; i < 7; i++) {
+            clock.addAndGet(500_000);
+            assertNotNull(rp.sessionTokens("absolute"), "step " + i);
+        }
+        clock.addAndGet(200_000);
+        assertNull(rp.sessionTokens("absolute"), "older than the absolute lifetime, however busy");
+
+        // A read within the minute does not write.
+        signInAs(rp, "quiet-user", "quiet");
+        SessionTokens first = rp.sessionTokens("quiet");
+        clock.addAndGet(30_000);
+        assertEquals(first.lastUsedAt(), rp.sessionTokens("quiet").lastUsedAt());
+        clock.addAndGet(31_000);
+        assertNotEquals(first.lastUsedAt(), rp.sessionTokens("quiet").lastUsedAt());
+    }
+
+    @Test
+    void zeroTurnsALifetimeOffAndTheDefaultsAreADayAndThirtyDays() throws Exception {
+        Map<String, Object> normalized = Config.normalize(RelyingPartyTest.config());
+        assertEquals(Map.of("idleTimeoutSec", 86_400, "absoluteLifetimeSec", 2_592_000), normalized.get("tokenCache"));
+        assertThrows(OidcError.class, () -> Config.normalize(RelyingPartyTest.with(RelyingPartyTest.config(), "tokenCache", Map.of("idle", 1))));
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        Map<String, Object> config = RelyingPartyTest.config();
+        config.put("tokenCache", Map.of("idleTimeoutSec", 0, "absoluteLifetimeSec", 0));
+        RelyingParty rp = RelyingParty.create(config).cacheClock(clock::get);
+        signInAs(rp, "forever-user", "forever");
+        clock.addAndGet(400L * 24 * 3600 * 1000);
+        assertNotNull(rp.sessionTokens("forever"));
+    }
+
+    @Test
+    void concurrentCallersShareOneRefresh() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        for (int round = 0; round < 5; round++) {
+            RelyingPartyTest.stub.expiresIn = 20;
+            String sid = "flight-" + round;
+            signInAs(rp, "flight-user-" + round, sid);
+            RelyingPartyTest.stub.expiresIn = 300;
+            RelyingPartyTest.stub.tokenDelayMs = 0;
+            CountDownLatch arrived = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            RelyingPartyTest.stub.refreshArrived = arrived;
+            RelyingPartyTest.stub.refreshRelease = release;
+            int before = RelyingPartyTest.stub.refreshHits.get();
+            List<Callable<String>> tasks = new ArrayList<>();
+            for (int i = 0; i < 12; i++) tasks.add(() -> rp.sessionAccessToken(sid).accessToken);
+            List<Future<String>> futures = new ArrayList<>();
+            for (Callable<String> task : tasks) futures.add(ConcurrencyRelyingPartyTest.pool.submit(task));
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            Thread.sleep(100);
+            RelyingPartyTest.stub.refreshArrived = null;
+            release.countDown();
+            String first = null;
+            for (Future<String> future : futures) {
+                String token = future.get(30, TimeUnit.SECONDS);
+                if (first == null) first = token;
+                assertEquals(first, token, "round " + round + ": every caller got the one refresh's token");
+            }
+            assertEquals(first, rp.sessionTokens(sid).accessToken());
+            assertEquals(1, RelyingPartyTest.stub.refreshHits.get() - before, "one refresh request for twelve callers");
+        }
+    }
+
+    @Test
+    void aRevocationDuringARefreshIsNotUndoneAcrossTwoProcesses() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider keys = sharedKeys("k", (byte) 5, (byte) 6);
+        RelyingParty a = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        RelyingParty b = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        for (int round = 0; round < 5; round++) {
+            RelyingPartyTest.stub.expiresIn = 20;
+            String sid = "race-" + round;
+            signInAs(a, "racer-" + round, sid);
+            CountDownLatch arrived = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            RelyingPartyTest.stub.refreshArrived = arrived;
+            RelyingPartyTest.stub.refreshRelease = release;
+            Future<Object> refresh = ConcurrencyRelyingPartyTest.pool.submit(() -> {
+                try {
+                    return a.sessionAccessToken(sid);
+                } catch (OidcError ended) {
+                    return ended;
+                }
+            });
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            RelyingPartyTest.stub.refreshArrived = null;
+            assertEquals(1, b.revokeCachedSessions("racer-" + round, null, null), "process b revokes it");
+            release.countDown();
+            assertTrue(refresh.get(30, TimeUnit.SECONDS) instanceof OidcError, "the refresh reports the session ended");
+            assertNull(a.sessionTokens(sid), "round " + round + ": the revoked session came back");
+            assertNull(b.sessionTokens(sid));
+        }
+    }
+
+    @Test
+    void invalidGrantAfterAnotherProcessRotatedUsesItsTokens() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider keys = sharedKeys("k", (byte) 7, (byte) 8);
+        RelyingParty a = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        RelyingParty b = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        RelyingPartyTest.stub.expiresIn = 20;
+        signInAs(a, "rotating-user", "rotating");
+        String oldRefresh = a.sessionTokens("rotating").refreshToken();
+        // Process a has read the entry and is about to refresh; process b
+        // refreshes first, and the provider then refuses a's old token.
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        RelyingPartyTest.stub.refreshArrived = arrived;
+        RelyingPartyTest.stub.refreshRelease = release;
+        Future<RelyingParty.Credentials> fromA = ConcurrencyRelyingPartyTest.pool.submit(() -> a.sessionAccessToken("rotating"));
+        assertTrue(arrived.await(10, TimeUnit.SECONDS));
+        RelyingPartyTest.stub.refreshArrived = null;
+        RelyingPartyTest.stub.expiresIn = 300;
+        RelyingParty.Credentials rotated;
+        try {
+            rotated = b.sessionAccessToken("rotating");
+            RelyingPartyTest.stub.refresh.remove(oldRefresh);
+        } finally {
+            release.countDown();
+        }
+        RelyingParty.Credentials seenByA = fromA.get(30, TimeUnit.SECONDS);
+        assertEquals(rotated.accessToken, seenByA.accessToken, "a used the tokens b wrote");
+        assertEquals(rotated.accessToken, a.sessionTokens("rotating").accessToken());
+    }
+
+    @Test
+    void invalidGrantWithNoRotationSignsOut() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        RelyingPartyTest.stub.expiresIn = 20;
+        signInAs(rp, "reused-user", "reused");
+        RelyingPartyTest.stub.refresh.clear();
+        OidcError refused = assertThrows(OidcError.class, () -> rp.sessionAccessToken("reused"));
+        assertEquals("invalid_grant", refused.oauthError);
+        assertNull(rp.sessionTokens("reused"));
+    }
+
+    /** Each revoking event removes exactly the sessions it names, in a store two processes share. */
+    @Test
+    void sharedSignalsRemoveExactlyTheNamedSessionsAcrossTwoProcesses() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        Map<String, Map<String, Object>> cases = new LinkedHashMap<>();
+        cases.put("sessionRevoked-by-sid", Map.of("type", Events.EVENT.get("sessionRevoked"), "subject",
+                complex("alice", "sid-alice"), "gone", List.of("alice-1")));
+        for (String name : List.of("credentialChange", "tokenClaimsChange", "sessionsRevoked", "accountDisabled",
+                "accountPurged", "credentialCompromise", "identifierChanged")) {
+            cases.put(name, Map.of("type", Events.EVENT.get(name), "subject",
+                    Map.of("format", "iss_sub", "iss", issuer, "sub", "alice"), "gone", List.of("alice-1", "alice-2")));
+        }
+        cases.put("sessionRevoked-by-subject", Map.of("type", Events.EVENT.get("sessionRevoked"), "subject",
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "alice"), "gone", List.of("alice-1", "alice-2")));
+        cases.put("accountDisabled-by-email", Map.of("type", Events.EVENT.get("accountDisabled"), "subject",
+                Map.of("format", "email", "email", "Alice@Example.com"), "gone", List.of("alice-1")));
+        cases.put("assuranceLevelChange-keeps", Map.of("type", Events.EVENT.get("assuranceLevelChange"), "subject",
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "alice"), "gone", List.of()));
+        for (Map.Entry<String, Map<String, Object>> one : cases.entrySet()) {
+            AppStore store = new AppStore();
+            CacheKeyProvider keys = sharedKeys("k", (byte) 11, (byte) 12);
+            RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+            RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+            signInAs(web, "alice", "alice-1");
+            // The second sign-in of alice has another provider session: the
+            // stub names it after the hint, so sign in under a second hint
+            // and give the entry alice's subject through storeSession.
+            SessionTokens second = web.sessionTokens("alice-1");
+            web.storeSession("alice-2", new SessionTokens("alice", second.accessToken(), second.tokenType(),
+                    second.refreshToken(), second.idToken(), second.expiresAt(), second.scope()));
+            signInAs(web, "bob", "bob-1");
+            SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                    .headers(() -> Map.of("authorization", "Bearer app-token"))
+                    .relyingParty(worker)
+                    .pollIntervalMs(60_000)
+                    .log(SignalsReceiverTest.quiet())
+                    .build();
+            receiver.start();
+            receiver.stop();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> subject = (Map<String, Object>) one.getValue().get("subject");
+            SignalsReceiverTest.deliver(String.valueOf(one.getValue().get("type")), subject, null, SignalsReceiverTest.signing, null, null);
+            receiver.pollOnce();
+            @SuppressWarnings("unchecked")
+            List<String> gone = (List<String>) one.getValue().get("gone");
+            for (String session : List.of("alice-1", "alice-2", "bob-1")) {
+                boolean expectedGone = gone.contains(session);
+                assertEquals(expectedGone, web.sessionTokens(session) == null, one.getKey() + ": " + session);
+            }
+            receiver.pollOnce();
+            receiver.stop();
+        }
+    }
+
+    @Test
+    void withNoReceiverNothingIsRevoked() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        signInAs(rp, "carol", "carol-1");
+        assertNotNull(rp.sessionTokens("carol-1"));
+        Map<String, Object> off = RelyingPartyTest.config();
+        off.put("signals", false);
+        RelyingParty quiet = RelyingParty.create(off);
+        signInAs(quiet, "dave", "dave-1");
+        assertEquals(1, ((MemorySessionStore) quiet.sessionStore()).size(), "signals off: no index entries");
+        assertEquals(0, quiet.revokeCachedSessions("dave", null, null));
+        assertNotNull(quiet.sessionTokens("dave-1"));
+    }
+
+    @Test
+    void nothingPrintsATokenOrAKey() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        RelyingParty.Transaction request = rp.authorize();
+        RelyingParty.Login login = rp.complete(RelyingPartyTest.query(RelyingPartyTest.manual(request.url).location()), request, "printed");
+        RelyingParty.Credentials token = rp.sessionAccessToken("printed");
+        SessionTokens tokens = rp.sessionTokens("printed");
+        CacheKeyProvider keys = CacheKeyProvider.random();
+        String key = java.util.HexFormat.of().formatHex(keys.current().key().getEncoded());
+        String index = Codec.b64UrlEncode(keys.indexKey().getEncoded());
+        List<String> printed = List.of(String.valueOf(login), String.valueOf(token), String.valueOf(tokens),
+                String.valueOf(request), String.valueOf(keys), String.valueOf(keys.current()), String.valueOf(rp),
+                String.valueOf(rp.sessionStore()));
+        for (String text : printed) {
+            assertFalse(text.contains(login.accessToken), text);
+            assertFalse(text.contains(login.refreshToken), text);
+            assertFalse(text.contains(login.idToken), text);
+            assertFalse(text.contains(request.codeVerifier), text);
+            assertFalse(text.contains(request.nonce), text);
+            assertFalse(text.contains(request.state), text);
+            assertFalse(text.contains(RelyingPartyTest.SECRET), text);
+            assertFalse(text.toLowerCase().contains(key), text);
+            assertFalse(text.contains(index), text);
+            assertFalse(text.contains("printed"), "the session handle: " + text);
+        }
+        assertTrue(String.valueOf(tokens).contains("<redacted>"));
+    }
+
+    @Test
+    void theEnvelopeIsTheDocumentedFormat() {
+        CacheKeyProvider keys = sharedKeys("kid-1", (byte) 1, (byte) 2);
+        byte[] plain = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
+        String envelope = CacheSeal.seal(keys, "ns", "slot", plain);
+        Map<String, Object> parsed = Jsons.map(Jsons.read(envelope));
+        assertEquals(List.of("v", "kid", "nonce", "ct"), new ArrayList<>(parsed.keySet()));
+        assertEquals(1, parsed.get("v"));
+        assertEquals("kid-1", parsed.get("kid"));
+        assertEquals(12, Codec.b64UrlDecode(String.valueOf(parsed.get("nonce")), "nonce").length);
+        assertEquals(plain.length + 16, Codec.b64UrlDecode(String.valueOf(parsed.get("ct")), "ct").length);
+        assertEquals("{\"a\":1}", new String(CacheSeal.open(keys, "ns", "slot", envelope), StandardCharsets.UTF_8));
+        assertNull(CacheSeal.open(keys, "other-ns", "slot", envelope));
+        assertNull(CacheSeal.open(keys, "ns", "other-slot", envelope));
+        assertNotEquals(envelope, CacheSeal.seal(keys, "ns", "slot", plain), "a fresh nonce per write");
+        assertNotEquals(CacheSeal.slot(keys, "a", "x"), CacheSeal.slot(keys, "b", "x"));
+        assertThrows(OidcError.class, () -> CacheKeyProvider.of(Map.of("k", new byte[16]), "k", new byte[32]));
+    }
+
+    static Map<String, Object> complex(String person, String sid) {
+        Map<String, Object> subject = new LinkedHashMap<>();
+        subject.put("format", "complex");
+        subject.put("user", Map.of("format", "iss_sub", "iss", SignalsReceiverTest.stub.base, "sub", person));
+        subject.put("session", Map.of("format", "opaque", "id", sid));
+        return subject;
+    }
+}

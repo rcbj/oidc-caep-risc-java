@@ -370,6 +370,9 @@ public final class SignalsReceiver {
                     }
                 }
             }
+            if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
+                event.put("cacheRemoved", revokeCached(eventType, subject, sessions));
+            }
             List<Consumer<Map<String, Object>>> called = new ArrayList<>();
             if (handlers.get(eventType) != null) called.addAll(handlers.get(eventType));
             if (handlers.get("*") != null) called.addAll(handlers.get("*"));
@@ -382,6 +385,34 @@ public final class SignalsReceiver {
                 }
             }
         }
+    }
+
+    /**
+     * Removes the cached tokens an event revokes, through the relying
+     * party's store: CAEP {@code session-revoked} by the provider session
+     * when the subject names one, otherwise (and for every other revoking
+     * event) every session of the person. The local sessions this
+     * process's index matched go too. Returns how many entries went.
+     */
+    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds) {
+        String sid = subject.get("idpSession") instanceof String text ? text : null;
+        String person = subject.get("person") instanceof String text ? text : null;
+        String email = subject.get("email") instanceof String text ? text : null;
+        int removed;
+        try {
+            if (sid != null && (Events.EVENT.get("sessionRevoked").equals(eventType) || (person == null && email == null))) {
+                removed = relyingParty.revokeCachedSessions(null, sid, null);
+            } else {
+                removed = relyingParty.revokeCachedSessions(person, null, email);
+            }
+            // Usually the same entries again; removing one twice is nothing.
+            for (String localId : localIds) relyingParty.removeSession(localId);
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            log.error("ssf: removing the cached tokens for " + eventType + " failed: " + err);
+            return 0;
+        }
+        return removed;
     }
 
     private List<String> sessionsFor(String eventType, Map<String, Object> subject) {

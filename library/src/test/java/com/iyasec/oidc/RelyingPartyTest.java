@@ -633,17 +633,17 @@ class RelyingPartyTest {
         stub.expiresIn = 20;
         Signed shortLived = signIn(rp);
         assertNotNull(shortLived.login.sessionId, "complete() without an identifier returns a handle");
-        assertNotNull(rp.sessionStore().get(shortLived.login.sessionId));
+        assertNotNull(rp.sessionTokens(shortLived.login.sessionId));
         RelyingParty.Credentials renewed = rp.sessionAccessToken(shortLived.login.sessionId);
         assertNotEquals(shortLived.login.accessToken, renewed.accessToken);
         assertEquals(rp.dpop().thumbprint(), proof("/token", "refresh_token").get("jkt"));
-        assertEquals(renewed.accessToken, rp.sessionStore().get(shortLived.login.sessionId).accessToken());
+        assertEquals(renewed.accessToken, rp.sessionTokens(shortLived.login.sessionId).accessToken());
         assertEquals("user-1", rp.userinfo(renewed.accessToken, renewed.tokenType, "user-1").get("sub"));
 
         stub.refresh.clear();
         OidcError refused = assertThrows(OidcError.class, () -> rp.sessionAccessToken(shortLived.login.sessionId));
         assertEquals("session", refused.code);
-        assertNull(rp.sessionStore().get(shortLived.login.sessionId), "a failed refresh removes the entry");
+        assertNull(rp.sessionTokens(shortLived.login.sessionId), "a failed refresh removes the entry");
 
         rp.removeSession("app-session-1");
         assertMessage("no tokens", () -> rp.sessionAccessToken("app-session-1"));
@@ -1002,6 +1002,7 @@ class RelyingPartyTest {
                     return;
                 }
                 if ("refresh_token".equals(grant)) {
+                    stub.refreshHits.incrementAndGet();
                     java.util.concurrent.CountDownLatch arrived = stub.refreshArrived;
                     if (arrived != null) {
                         arrived.countDown();
@@ -1338,6 +1339,7 @@ class RelyingPartyTest {
         final java.util.concurrent.atomic.AtomicLong serial = new java.util.concurrent.atomic.AtomicLong();
         final java.util.concurrent.atomic.AtomicInteger jwksHits = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger clientCredentialHits = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger refreshHits = new java.util.concurrent.atomic.AtomicInteger();
         volatile long jwksDelayMs;
         volatile long tokenDelayMs;
         /** When set, a refresh_token request counts it down and waits for refreshRelease. */

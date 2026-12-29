@@ -90,7 +90,7 @@ class ConcurrencyRelyingPartyTest {
                 assertEquals(user, login.subject);
                 assertEquals(user + "@example.com", login.email);
                 assertEquals("session-" + user, login.sessionId);
-                SessionTokens stored = rp.sessionStore().get("session-" + user);
+                SessionTokens stored = rp.sessionTokens("session-" + user);
                 assertNotNull(stored, "the session of " + user + " was lost");
                 assertEquals(user, stored.subject(), "a session was crossed");
                 RelyingParty.Credentials token = rp.sessionAccessToken("session-" + user);
@@ -98,11 +98,11 @@ class ConcurrencyRelyingPartyTest {
             }
             String leaving = "session-user-" + round + "-0";
             rp.removeSession(leaving);
-            assertNull(rp.sessionStore().get(leaving));
+            assertNull(rp.sessionTokens(leaving));
             for (int i = 1; i < USERS; i++) {
                 String user = "user-" + round + "-" + i;
                 assertNotNull(rp.sessionAccessToken("session-" + user).accessToken, user + " is still signed in");
-                assertEquals(user, rp.sessionStore().get("session-" + user).subject());
+                assertEquals(user, rp.sessionTokens("session-" + user).subject());
             }
         }
     }
@@ -160,7 +160,7 @@ class ConcurrencyRelyingPartyTest {
             release.countDown();
             refresh.get(30, TimeUnit.SECONDS);
             signOut.get(30, TimeUnit.SECONDS);
-            assertNull(rp.sessionStore().get(sid), "round " + round + ": the signed-out session came back");
+            assertNull(rp.sessionTokens(sid), "round " + round + ": the signed-out session came back");
             assertThrows(OidcError.class, () -> rp.sessionAccessToken(sid));
         }
     }
@@ -236,9 +236,9 @@ class ConcurrencyRelyingPartyTest {
                     signInAs(rp, user, sid);
                     RelyingParty.Credentials token = rp.sessionAccessToken(sid);
                     if (!user.equals(rp.userinfo(token.accessToken, token.tokenType, user).get("sub"))) problems.incrementAndGet();
-                    if (rp.sessionStore().get(sid) == null || !user.equals(rp.sessionStore().get(sid).subject())) problems.incrementAndGet();
+                    if (rp.sessionTokens(sid) == null || !user.equals(rp.sessionTokens(sid).subject())) problems.incrementAndGet();
                     rp.removeSession(sid);
-                    if (rp.sessionStore().get(sid) != null) problems.incrementAndGet();
+                    if (rp.sessionTokens(sid) != null) problems.incrementAndGet();
                     done++;
                 }
                 return done;

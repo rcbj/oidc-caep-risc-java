@@ -1,0 +1,97 @@
+---
+title: The sign-in token cache
+---
+
+# The sign-in token cache
+
+`RelyingParty.complete(query, transaction, sessionId)` keeps a sign-in's tokens (access token, refresh token, ID token, scope, expiry) under the application's session identifier, and `sessionAccessToken(sessionId)` hands back a valid access token, refreshing it when fewer than 30 seconds remain. Nothing that was cached before is cached less: the ID token, its claims and the refresh token stay, because applications use them. This page lists how the cache protects them, and every option with its default.
+
+## Defaults
+
+A relying party built with nothing but its usual configuration (issuer or `metadataUrl`, client id, client secret or key, redirect URI) needs nothing else: no store, no key, no service.
+
+| Feature | Default | How to change it |
+|---|---|---|
+| Entries encrypted (AES-256-GCM) in the default `MemorySessionStore` | **on**, under a random key made when the relying party is built | — |
+| Store slots are a keyed hash of the session id, never the id | **on** (HMAC-SHA-256; SHA-256 for a store with no key) | — |
+| Idle timeout, checked at every read | **on**, 24 hours | `tokenCache.idleTimeoutSec`; `0` turns it off |
+| Absolute lifetime, checked at every read | **on**, 30 days | `tokenCache.absoluteLifetimeSec`; `0` turns it off |
+| One refresh at a time per session, written back by compare-and-set | **on** | — |
+| Tokens, keys and secrets kept out of every `toString()` | **on** | — |
+| Plaintext and key bytes wiped after use | **on** (see *Wiping*) | — |
+| Cached tokens removed on Shared Signals events | **on once a receiver is built with `.relyingParty(rp)`**; no receiver, nothing changes | `signals: false` turns signals off altogether |
+| Encryption of an application's own (shared or persistent) store | **off**: entries kept as before, one warning | `rp.sessionStore(store, CacheKeyProvider)` |
+| DPoP | unchanged: `dpop` `auto` (used when the provider advertises it) | `dpop`: `never`, `auto`, `always` |
+| Process hardening (core dumps) | **off**; an operator's choice | see *Process hardening* |
+
+```json
+{ "tokenCache": { "idleTimeoutSec": 86400, "absoluteLifetimeSec": 2592000 } }
+```
+
+`tokenCache` accepts only those two keys; anything else is a configuration error.
+
+## Encrypted entries
+
+What a store holds for a session is an envelope, never the tokens:
+
+```json
+{"v":1,"kid":"…","nonce":"<12 random bytes, base64url>","ct":"<AES-256-GCM ciphertext and 128-bit tag, base64url>"}
+```
+
+The cipher is the JDK's `AES/GCM/NoPadding`, with a fresh random nonce for every write. The additional authenticated data is `iya-token-cache/v1`, the store namespace, the slot and the `kid`, each as a four-byte big-endian length and its UTF-8 bytes, so an envelope copied to another slot or another store does not open. The plaintext is the entry's JSON, including `createdAt` and `lastUsedAt`.
+
+A `SessionStore` stores a `SessionTokens` record. A sealed entry is a `SessionTokens` whose `tokenType` is `iya-token-cache/v1` and whose `accessToken` is the envelope, every other field empty (`SessionTokens.isSealed()`), so a shared store that already writes the seven fields of `SessionTokens` keeps sealed entries without change.
+
+**An entry that does not open is no session.** A changed byte, an envelope moved from another slot, a `kid` the provider no longer has, or a plaintext entry in a store that now has a key: the entry is deleted, `sessionTokens()` returns null, `sessionAccessToken()` throws `OidcError` code `session` as for a signed-out session, and the person signs in again. It is never an error of its own kind.
+
+## Key providers
+
+`CacheKeyProvider` has `current()` (the kid and key new entries are sealed with), `byId(kid)` (the key an envelope names, or null) and `indexKey()` (the HMAC key for slots).
+
+- **The default store** (`MemorySessionStore`, also when installed with `rp.sessionStore(new MemorySessionStore())`) uses `CacheKeyProvider.random()`: a 32-byte AES key and a 32-byte index key from `SecureRandom`, held only in that object, never exported, never logged. Its sessions do not survive a restart, as before.
+- **An application's own store** (Redis, SQL, anything several processes share) has no key unless the application gives one. Without one its entries are kept unsealed, as before, still under hashed slots, and the relying party logs one warning naming `RelyingParty.sessionStore(SessionStore, CacheKeyProvider)`.
+- **`CacheKeyProvider.of(keys, currentKid, indexKey)`** takes keys from the application's configuration or secret store: every key that may still be needed by kid (32 bytes each), the kid to write with, and a 32-byte index key. Every process sharing the store needs the same provider.
+- **A KMS** is the application's own implementation of the interface: `current()` and `byId()` return data keys the KMS released or unwrapped. No KMS SDK is a dependency of this library.
+
+**Rotation:** add the new key, make it current, keep the old one in `byId` until entries sealed under it have expired (the absolute lifetime at most). **Keep the index key** when rotating: a new index key moves every slot, and every session is lost.
+
+## Slots
+
+The store is keyed by `base64url(HMAC-SHA-256(indexKey, len‖namespace‖len‖sessionId))`, or SHA-256 of the same bytes for a store with no key. The same holds for the index the Shared Signals revocation uses (subject, provider session `sid`, email to sessions), which lives in the same store under namespaces of its own.
+
+**Upgrading changes the slots**, so sessions an earlier version wrote to a persistent store are not found: each person signs in once more. `rp.storeSession(sessionId, tokens)` writes tokens obtained elsewhere (for example read from the old store) under the new rules. Read the cache through `rp.sessionTokens(sessionId)`, never through `rp.sessionStore()`.
+
+## Lifetimes
+
+Each entry carries `createdAt` and `lastUsedAt`. At every read, an entry idle for `tokenCache.idleTimeoutSec` or older than `tokenCache.absoluteLifetimeSec` is deleted and reported as no session. There are no timers. `lastUsedAt` is written back at most once a minute, by compare-and-set, so most reads write nothing. An entry written by an earlier version has no times and gains them at its first read.
+
+## Refresh
+
+- **Single-flight:** inside one process, one refresh runs per session; concurrent callers wait for its result.
+- **Compare-and-set:** the refreshed tokens are written only if the entry is still the one that was read. A session signed out or revoked while the refresh ran stays removed; `sessionAccessToken()` reports that it ended.
+- **A rotated refresh token:** when the provider answers `invalid_grant`, the entry is read again; if another process already rotated it, its tokens are used. Otherwise the entry is removed and the person is signed out.
+- `SessionStore.compareAndSet(slot, expected, next)` (`next` null removes) is atomic in `MemorySessionStore`. The interface's default reads, compares and writes under the store object's monitor: atomic in one process only. **A shared store should implement it** with its own conditional write (a Redis transaction or script, `UPDATE … WHERE value = ?`); otherwise two processes refreshing the same session at once may both refresh, and the second write wins.
+
+## Revocation on Shared Signals
+
+A `SignalsReceiver` built with `.relyingParty(rp)` removes cached tokens through `rp.revokeCachedSessions(subject, sid, email)`, which goes through the store, so a session signed in through another process sharing the store is removed too. What the receiver already did (`onEndSessions`, Remove Subject, the handlers) is unchanged.
+
+| Event | What is removed |
+|---|---|
+| CAEP `session-revoked` | the provider session's sessions when the subject names one (`complex` with a `session`), otherwise every session of the person |
+| CAEP `credential-change`, `token-claims-change` | every session of the person; the next request signs in again |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the person |
+
+The person is the `iss_sub` subject's `sub`, else its email. RISC `identifier-changed` is now one of the default `eventsRequested`. With no receiver, or one built without `.relyingParty(rp)`, nothing is removed by this library.
+
+## Redaction
+
+`SessionTokens`, `RelyingParty.Login`, `RelyingParty.Credentials`, `RelyingParty.Transaction`, `CacheKeyProvider` and its keys, `MemorySessionStore` and `RelyingParty` print no token, refresh token, ID token, state, nonce, code verifier, session handle, client secret or key in `toString()`. No log line or error message of the library carries one.
+
+## Wiping
+
+The sealed plaintext and every key array the library builds are overwritten with `Arrays.fill` after use. A token itself is a Java `String`, which cannot be wiped: it stays in the heap until it is collected.
+
+## Process hardening
+
+A library should not change its host process, so it does not. On Linux the operator can keep tokens out of core dumps with `ulimit -c 0` (or `LimitCORE=0` in a systemd unit) and `-XX:-CreateCoredumpOnCrash`, and should not run the JVM with heap dumps on error (`-XX:+HeapDumpOnOutOfMemoryError`) where a dump could be read by someone else.
