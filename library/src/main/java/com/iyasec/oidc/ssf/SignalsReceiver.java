@@ -457,9 +457,9 @@ public final class SignalsReceiver {
     }
 
     /** How often a SET is left for redelivery before it is refused instead. */
-    static final int MAX_REDELIVERIES = 5;
+    public static final int MAX_REDELIVERIES = 5;
     /** How long a SET is left for redelivery, from its first delivery, before it is refused. */
-    static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
+    public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
     private static final int REDELIVERIES_REMEMBERED = 10_000;
     /** jti to {attempts, first seen}; bounded, oldest first. */
     private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
