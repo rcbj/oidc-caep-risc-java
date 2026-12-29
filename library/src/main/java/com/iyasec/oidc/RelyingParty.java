@@ -428,6 +428,15 @@ public final class RelyingParty {
         }
     }
 
+    /**
+     * The cache's absolute lifetime in seconds ({@code tokenCache.absoluteLifetimeSec});
+     * 0 when it is off. A Shared Signals receiver keeps a revocation it could
+     * not apply yet for this long.
+     */
+    public long cacheAbsoluteLifetimeSec() {
+        return cacheAbsoluteSec;
+    }
+
     /** For tests: the cache over the current store. */
     SessionCache sessionCache() {
         return sessions;
@@ -610,7 +619,10 @@ public final class RelyingParty {
         Login login = loginFrom(tokens, claims);
         login.sessionId = text(sessionId) ? sessionId : Codec.randomToken();
         SessionCache cache = sessions;
-        String email = login.email == null ? null : login.email.toLowerCase(java.util.Locale.ROOT);
+        // Only a verified email is listed: an unverified one names nobody, and
+        // a revocation by email must not reach a session that merely claimed it.
+        String email = login.email == null || !Boolean.TRUE.equals(claims.get("email_verified"))
+                ? null : login.email.toLowerCase(java.util.Locale.ROOT);
         // The index a Shared Signals event is matched against is in the
         // store, so whichever process receives the event finds the session.
         keepSession(cache, login.sessionId, sessionTokens(login), login.subject, login.sid, email);

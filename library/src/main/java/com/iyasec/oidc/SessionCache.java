@@ -218,8 +218,9 @@ final class SessionCache {
      * <p>A listed slot whose session is absent is pruned only after
      * {@link #PRUNE_GRACE_MS}: until then it may be a sign-in that has not
      * written its session yet. When the list is still over
-     * {@link #MAX_INDEXED}, the oldest go, and a live session that goes is
-     * signed out (removed), so no session stays in the store unlisted.
+     * {@link #MAX_INDEXED}, the oldest go; a live session that goes from
+     * the subject list is signed out (removed), so no session stays in the
+     * store out of the reach of a revocation of its person.
      *
      * @return whether the slot was added (false: it was listed already)
      * @throws OidcError code {@code session} when the entry cannot be written now
@@ -240,16 +241,25 @@ final class SessionCache {
             }
             boolean present = false;
             for (Listed one : listed) if (one.slot().equals(sessionSlot)) present = true;
-            if (present) return false;
+            if (present) {
+                // Listed already (a sign-in again under the same session):
+                // the list is still written back, keeping when the slot was
+                // listed, so its own lifetime starts again with the session's.
+                if (store.compareAndSet(slot, stored, encodeIndex(namespace, slot, listed))) return false;
+                continue;
+            }
             long now = now();
             listed.removeIf(one -> now - one.listedAt() >= PRUNE_GRACE_MS && store.get(one.slot()) == null);
             listed.add(new Listed(sessionSlot, now));
             List<String> evicted = new ArrayList<>();
             while (listed.size() > MAX_INDEXED) evicted.add(listed.remove(0).slot());
             if (store.compareAndSet(slot, stored, encodeIndex(namespace, slot, listed))) {
-                // Evicted from its list means signed out: a session left
-                // in the store unlisted would be out of a revocation's reach.
-                for (String gone : evicted) removeAndUnlist(gone);
+                // Evicted from the subject list means signed out: every
+                // revocation of a person goes through that list, so a
+                // session left out of it would be out of a revocation's
+                // reach. The sid and email lists are narrower ways to the
+                // same sessions, and a slot dropped from one is only dropped.
+                if (NS_SUBJECT.equals(namespace)) for (String gone : evicted) removeAndUnlist(gone);
                 return true;
             }
         }

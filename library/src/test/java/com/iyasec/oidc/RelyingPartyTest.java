@@ -1091,6 +1091,8 @@ class RelyingPartyTest {
         if (row.get("acr") != null) payload.put("acr", row.get("acr"));
         payload.put("nonce", row.get("nonce"));
         payload.put("email", row.get("email"));
+        // A login_hint starting "unverified" signs in a person whose email is not verified.
+        payload.put("email_verified", !row.get("sub").startsWith("unverified"));
         payload.put("name", "Demo User");
         payload.put("preferred_username", row.get("sub"));
         payload.put("sid", row.get("sid"));

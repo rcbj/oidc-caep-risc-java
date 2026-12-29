@@ -273,6 +273,7 @@ public final class SignalsReceiver {
             pendingErrs = new LinkedHashMap<>(errs);
             errs.clear();
         }
+        applyRetries();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("maxEvents", maxEvents);
         body.put("returnImmediately", true);
@@ -306,11 +307,17 @@ public final class SignalsReceiver {
             } catch (Redeliver later) {
                 Caught.warn(later);
                 if (redeliveryExhausted(jti)) {
-                    // Bounded: after MAX_REDELIVERIES attempts or
+                    // Bounded: at the MAX_REDELIVERIES-th delivery, or after
                     // MAX_REDELIVERY_AGE_MS, the SET is refused, so it stops
-                    // coming back and the operator sees why.
-                    log.error("ssf-redelivery-limit: SET " + jti + " could not be applied after "
-                            + MAX_REDELIVERIES + " deliveries and is refused: " + later.getCause());
+                    // coming back. Its revocation is not lost: it is kept
+                    // here and applied again at every poll.
+                    List<String> types = new ArrayList<>();
+                    for (Retry retry : later.unapplied) types.add(retry.eventType());
+                    Throwable cause = later.getCause();
+                    log.error("ssf-redelivery-limit: SET " + jti + " (" + String.join(", ", types)
+                            + ") could not be applied in " + MAX_REDELIVERIES + " deliveries and is refused; its revocation"
+                            + " is kept and retried at every poll: " + (cause == null ? "unknown" : cause.getClass().getName()));
+                    keepForRetry(later.unapplied);
                     Map<String, Object> problem = new LinkedHashMap<>();
                     problem.put("err", "invalid_request");
                     problem.put("description", "the receiver could not apply this event");
@@ -370,7 +377,8 @@ public final class SignalsReceiver {
         }
         Map<String, Object> events = map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new OidcError("validation", "the SET carries no events");
-        Redeliver redeliver = null;
+        List<Retry> unapplied = new ArrayList<>();
+        Throwable unappliedCause = null;
         for (Map.Entry<String, Object> entry : events.entrySet()) {
             String eventType = entry.getKey();
             Map<String, Object> eventBody = map(entry.getValue());
@@ -404,11 +412,12 @@ public final class SignalsReceiver {
             }
             if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
                 try {
-                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions));
+                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions, true));
                 } catch (Redeliver later) {
                     // The handlers still run now; the redelivery runs them
                     // again (delivery is at least once).
-                    redeliver = later;
+                    unapplied.add(new Retry(eventType, subject, System.currentTimeMillis()));
+                    unappliedCause = later.getCause();
                     event.put("cacheRemoved", 0);
                 }
             }
@@ -424,7 +433,7 @@ public final class SignalsReceiver {
                 }
             }
         }
-        if (redeliver != null) throw redeliver;
+        if (!unapplied.isEmpty()) throw new Redeliver(unappliedCause, unapplied);
     }
 
     /**
@@ -434,7 +443,7 @@ public final class SignalsReceiver {
      * event) every session of the person. The local sessions this
      * process's index matched go too. Returns how many entries went.
      */
-    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds) {
+    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds, boolean loud) {
         String sid = subject.get("idpSession") instanceof String text ? text : null;
         String person = subject.get("person") instanceof String text ? text : null;
         String email = subject.get("email") instanceof String text ? text : null;
@@ -451,12 +460,12 @@ public final class SignalsReceiver {
             // does not hold yet, a provider that failed): the SET is left
             // unacknowledged, so the transmitter delivers it again.
             Caught.error(err);
-            log.error("ssf: removing the cached tokens for " + eventType + " failed, the SET is left for redelivery: " + err);
-            throw new Redeliver(err);
+            if (loud) log.error("ssf: removing the cached tokens for " + eventType + " failed, the SET is left for redelivery: " + err);
+            throw new Redeliver(err, List.of());
         }
     }
 
-    /** How often a SET is left for redelivery before it is refused instead. */
+    /** How many times a SET that cannot be applied is delivered: at the last of them it is refused. */
     public static final int MAX_REDELIVERIES = 5;
     /** How long a SET is left for redelivery, from its first delivery, before it is refused. */
     public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
@@ -480,12 +489,80 @@ public final class SignalsReceiver {
         }
     }
 
+    /**
+     * A revocation of the cached sessions that could not be applied yet:
+     * after the SET carrying it is refused at the redelivery limit, it is
+     * applied again at every poll until it succeeds or is older than the
+     * cache's absolute lifetime, after which no session it names can live.
+     */
+    record Retry(String eventType, Map<String, Object> subject, long since) {}
+
+    /** At most this many revocations wait to be applied again; the oldest goes first. */
+    public static final int MAX_RETRIES = 10_000;
+    /** How long a retry is kept when the cache has no absolute lifetime: the default lifetime. */
+    private static final long RETRY_FALLBACK_MS = 30L * 24 * 3600 * 1000;
+    private final LinkedHashMap<String, Retry> retries = new LinkedHashMap<>();
+
+    private void keepForRetry(List<Retry> unapplied) {
+        synchronized (retries) {
+            for (Retry retry : unapplied) {
+                retries.remove(retry.eventType() + "\n" + retry.subject());
+                retries.put(retry.eventType() + "\n" + retry.subject(), retry);
+            }
+            while (retries.size() > MAX_RETRIES) {
+                String oldest = retries.keySet().iterator().next();
+                log.error("ssf-retry-limit: a revocation of cached sessions (" + retries.get(oldest).eventType()
+                        + ") is dropped from the retry list, which is full");
+                retries.remove(oldest);
+            }
+        }
+    }
+
+    /** Applies the revocations kept for retry again; each poll calls it. */
+    private void applyRetries() {
+        if (relyingParty == null) return;
+        List<Map.Entry<String, Retry>> pending;
+        synchronized (retries) {
+            if (retries.isEmpty()) return;
+            pending = new ArrayList<>(retries.entrySet());
+        }
+        long keep = relyingParty.cacheAbsoluteLifetimeSec() > 0 ? relyingParty.cacheAbsoluteLifetimeSec() * 1000 : RETRY_FALLBACK_MS;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Retry> entry : pending) {
+            Retry retry = entry.getValue();
+            boolean done = now - retry.since() >= keep;
+            if (!done) {
+                try {
+                    revokeCached(retry.eventType(), retry.subject(), List.of(), false);
+                    done = true;
+                    log.info("ssf: a revocation of cached sessions (" + retry.eventType() + ") kept for retry is applied");
+                } catch (Redeliver later) {
+                    Caught.warn(later);
+                }
+            }
+            if (done) {
+                synchronized (retries) {
+                    retries.remove(entry.getKey(), retry);
+                }
+            }
+        }
+    }
+
+    /** How many revocations of cached sessions wait to be applied again. */
+    public int retriesPending() {
+        synchronized (retries) {
+            return retries.size();
+        }
+    }
+
     /** A SET that was verified and could not be acted on yet: neither acknowledged nor refused. */
     static final class Redeliver extends RuntimeException {
         private static final long serialVersionUID = 1L;
+        final transient List<Retry> unapplied;
 
-        Redeliver(Throwable cause) {
+        Redeliver(Throwable cause, List<Retry> unapplied) {
             super("left for redelivery", cause);
+            this.unapplied = unapplied;
         }
     }
 

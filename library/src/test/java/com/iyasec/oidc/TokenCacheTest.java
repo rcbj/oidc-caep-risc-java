@@ -325,6 +325,10 @@ class TokenCacheTest {
         OidcError refused = assertThrows(OidcError.class, () -> rp.sessionAccessToken("reused"));
         assertEquals("invalid_grant", refused.oauthError);
         assertNull(rp.sessionTokens("reused"));
+        SessionCache cache = rp.sessionCache();
+        assertEquals(List.of(), cache.indexed(SessionCache.NS_SUBJECT, "reused-user"), "unlisted from its subject");
+        assertEquals(List.of(), cache.indexed(SessionCache.NS_SID, "sid-reused-user"), "and from its sid");
+        assertEquals(List.of(), cache.indexed(SessionCache.NS_EMAIL, "reused-user@example.com"), "and from its email");
     }
 
     /** Each revoking event removes exactly the sessions it names, in a store two processes share. */
@@ -648,6 +652,128 @@ class TokenCacheTest {
         assertEquals(List.of(), cache.indexed(SessionCache.NS_SUBJECT, "expiring"), "an expired session is unlisted at read");
     }
 
+    /** A sign-in again under a listed session rewrites the list, so the list lives as long as the newest session in it. */
+    @Test
+    void aSignInAgainRenewsTheListItIsIn() {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        Map<String, Object> config = RelyingPartyTest.config();
+        config.put("tokenCache", Map.of("idleTimeoutSec", 3600, "absoluteLifetimeSec", 3600));
+        RelyingParty rp = RelyingParty.create(config).cacheClock(clock::get);
+        rp.storeSession("again", new SessionTokens("renewed", "at-1", "Bearer", null, null, 0, "openid"));
+        clock.addAndGet(3_000_000);
+        rp.storeSession("again", new SessionTokens("renewed", "at-2", "Bearer", null, null, 0, "openid"));
+        clock.addAndGet(1_000_000);
+        assertNotNull(rp.sessionTokens("again"), "the session signed in again is 1000 s old");
+        assertEquals(1, rp.revokeCachedSessions("renewed", null, null), "and its list still reaches it");
+    }
+
+    /** Every list write is distinct, sealed or not, so a compare-and-set against an older read cannot match it. */
+    @Test
+    void everyListWriteCarriesAFreshRevision() {
+        AppStore store = new AppStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store).cacheClock(() -> 1_000_000L);
+        SessionCache cache = rp.sessionCache();
+        String list = CacheSeal.slot(null, SessionCache.NS_SUBJECT, "rev-user");
+        rp.storeSession("rev", new SessionTokens("rev-user", "at", "Bearer", null, null, 0, "openid"));
+        SessionTokens first = store.map.get(list);
+        cache.index(SessionCache.NS_SUBJECT, "rev-user", cache.sessionSlot("rev"));
+        SessionTokens second = store.map.get(list);
+        assertNotNull(first);
+        assertNotEquals(first, second, "the same list at the same instant is still a different value");
+        assertEquals(List.of(cache.sessionSlot("rev")), cache.indexed(SessionCache.NS_SUBJECT, "rev-user"));
+    }
+
+    /** A full sid or email list drops its oldest slot without signing it out; only the subject list signs out. */
+    @Test
+    void evictionFromASidListDoesNotSignOut() {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        SessionCache cache = rp.sessionCache();
+        int count = SessionCache.MAX_INDEXED + 1;
+        for (int i = 0; i < count; i++) {
+            rp.storeSession("sid-" + i, new SessionTokens("owner-" + i, "at", "Bearer", null, null, 0, "openid"));
+            cache.index(SessionCache.NS_SID, "shared-sid", cache.sessionSlot("sid-" + i));
+        }
+        assertNotNull(rp.sessionTokens("sid-0"), "dropped from the sid list only");
+        assertEquals(1, rp.revokeCachedSessions("owner-0", null, null), "and still reached through its subject");
+    }
+
+    /** An email the provider did not verify is not listed, so a revocation by that email does not reach the session. */
+    @Test
+    void anUnverifiedEmailIsNotListed() throws Exception {
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        signInAs(rp, "unverified-ann", "unverified-1");
+        signInAs(rp, "verified-bea", "verified-1");
+        assertEquals(List.of(), rp.sessionCache().indexed(SessionCache.NS_EMAIL, "unverified-ann@example.com"));
+        assertEquals(0, rp.revokeCachedSessions(null, null, "unverified-ann@example.com"));
+        assertNotNull(rp.sessionTokens("unverified-1"));
+        assertEquals(1, rp.revokeCachedSessions(null, null, "verified-bea@example.com"));
+    }
+
+    /** A provider whose keys can be switched, as a process that receives the new key later. */
+    static final class Switchable implements CacheKeyProvider {
+        final CacheKeyProvider before;
+        final CacheKeyProvider after;
+        volatile boolean switched;
+
+        Switchable(CacheKeyProvider before, CacheKeyProvider after) {
+            this.before = before;
+            this.after = after;
+        }
+
+        CacheKeyProvider now() {
+            return switched ? after : before;
+        }
+
+        public CacheKey current() {
+            return now().current();
+        }
+
+        public javax.crypto.SecretKey byId(String kid) {
+            return now().byId(kid);
+        }
+
+        public javax.crypto.SecretKey indexKey() {
+            return now().indexKey();
+        }
+    }
+
+    /** A revocation whose SET was refused at the redelivery limit is kept and applied once it can be. */
+    @Test
+    void aRevocationRefusedAtTheLimitIsAppliedLater() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        Switchable keys = new Switchable(behind, rotated);
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        signInAs(web, "gina", "gina-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "gina"), null, SignalsReceiverTest.signing, null, null);
+        for (int i = 0; i < SignalsReceiver.MAX_REDELIVERIES + 1; i++) receiver.pollOnce();
+        assertTrue(SignalsReceiverTest.stub.errs.containsKey(jti), "the SET was refused at the limit");
+        assertEquals(1, receiver.retriesPending());
+        receiver.pollOnce();
+        assertNotNull(web.sessionTokens("gina-1"), "still not applicable here");
+        keys.switched = true;
+        receiver.pollOnce();
+        assertEquals(0, receiver.retriesPending());
+        assertNull(web.sessionTokens("gina-1"), "the kept revocation removed it once the key arrived");
+    }
+
     /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */
     @Test
     void redeliveryIsBoundedAndAStuckBatchDoesNotSpin() throws Exception {
@@ -677,6 +803,9 @@ class TokenCacheTest {
             SignalsReceiverTest.stub.moreAvailable = true;
             assertFalse(receiver.pollOnce(), "a batch that made no progress does not ask for an immediate poll");
             for (int i = 1; i < SignalsReceiver.MAX_REDELIVERIES; i++) receiver.pollOnce();
+            // Five deliveries have been made; the fifth was refused, and the
+            // refusal is sent with the next poll, not earlier.
+            assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti), "not refused before the fifth delivery");
             receiver.pollOnce();
         } finally {
             SignalsReceiverTest.stub.moreAvailable = false;
