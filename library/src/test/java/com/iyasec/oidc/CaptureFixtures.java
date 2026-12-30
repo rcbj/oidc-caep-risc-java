@@ -11,7 +11,16 @@ public final class CaptureFixtures {
         RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
         captured.noteListing(true);
         captured.put(slot, "g:fixture");
-        captured.adopt(slot, new SessionTokens("someone", "at", "Bearer", null, null, 0, "openid"));
+        SessionTokens stored = new SessionTokens("someone", "at", "Bearer", null, null, 0, "openid");
+        if (!RelyingParty.UnreadableSessions.reserve(RelyingParty.UnreadableSessions.sizeOf(stored))) {
+            throw new IllegalStateException("the reserve for kept bytes is full");
+        }
+        captured.keepUnresolved(slot, stored);
         return captured;
+    }
+
+    /** How many removed sessions a capture keeps bytes for. */
+    public static int unresolvedCount(RelyingParty.UnreadableSessions captured) {
+        return captured.unresolvedSnapshot().size();
     }
 }

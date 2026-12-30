@@ -596,12 +596,6 @@ public final class RelyingParty {
             if (before != null) release(sizeOf(before));
         }
 
-        /** Keeps bytes whose size is not reserved yet, reserving it. */
-        synchronized void adopt(String slot, SessionTokens stored) {
-            KEPT_BYTES.addAndGet(sizeOf(stored));
-            keepUnresolved(slot, stored);
-        }
-
         /** Gives back every kept byte; for a capture that is dropped. */
         public synchronized void discard() {
             unresolved.values().forEach(stored -> release(sizeOf(stored)));
