@@ -40,6 +40,7 @@ public final class SignalsReceiver {
     private final Supplier<Map<String, String>> headers;
     private final Transport transport;
     private final RelyingParty relyingParty;
+    private final RevocationRetries retries;
     private final List<String> eventsRequested;
     private final List<String> endOn;
     private final String description;
@@ -83,6 +84,10 @@ public final class SignalsReceiver {
         this.transport = builder.transport;
         this.relyingParty = builder.relyingParty;
         List<String> events = new ArrayList<>(builder.eventsRequested == null ? Events.DEFAULT_EVENTS_REQUESTED : builder.eventsRequested);
+        // An event the application names in endOn is one it wants delivered.
+        // Only an explicit endOn adds to the list: the default ending events
+        // are all requested already, so a default stream does not change.
+        if (builder.endOn != null) for (String event : builder.endOn) if (!events.contains(event)) events.add(event);
         Pep pep = pepWantingEvents(builder.relyingParty);
         if (pep != null && !events.contains(Pep.POLICIES_CHANGED_EVENT)) events.add(Pep.POLICIES_CHANGED_EVENT);
         this.eventsRequested = List.copyOf(events);
@@ -91,6 +96,10 @@ public final class SignalsReceiver {
         this.pollIntervalMs = checkedInterval(builder.pollIntervalMs);
         this.maxEvents = checkedMaxEvents(builder.maxEvents);
         this.log = builder.log == null ? new PrintLog() : builder.log;
+        java.util.function.LongSupplier clock = builder.clock == null ? System::currentTimeMillis : builder.clock;
+        this.retries = new RevocationRetries(MAX_RETRIES, clock, this.log);
+        if (builder.revocationSkewSec < 0) throw new OidcError("config", "revocationClockSkewSec must not be negative");
+        this.revocationSkewMs = builder.revocationSkewSec * 1000;
         this.onError = builder.onError;
         this.addSubjects = builder.addSubjects && !subjectsConfiguredOff(builder.relyingParty);
         this.index = builder.index == null ? new MemorySessionIndex() : builder.index;
@@ -364,6 +373,7 @@ public final class SignalsReceiver {
             pendingErrs = new LinkedHashMap<>(errs);
             errs.clear();
         }
+        applyRetries();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("maxEvents", maxEvents);
         body.put("returnImmediately", true);
@@ -385,6 +395,7 @@ public final class SignalsReceiver {
         if (payload == null) payload = Map.of();
         Map<String, Object> sets = map(payload.get("sets"));
         if (sets == null) sets = Map.of();
+        int progressed = 0;
         for (Map.Entry<String, Object> entry : sets.entrySet()) {
             String jti = entry.getKey();
             try {
@@ -392,6 +403,54 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     ack.add(jti);
                     errs.remove(jti);
+                }
+                progressed++;
+                forgetRedelivery(jti);
+            } catch (Redeliver later) {
+                Caught.warn(later);
+                List<RevocationRetries.Retry> atFirst = new ArrayList<>();
+                long firstFailed = redeliveryExhaustedSince(jti, later.iatMs, later.unapplied, atFirst);
+                if (firstFailed >= 0) {
+                    // Bounded: MAX_REDELIVERY_AGE_MS after its first failure
+                    // here (or once its iat is that old), the SET is refused,
+                    // so it stops coming back. Its revocation is not lost: it is kept
+                    // here and applied again at every poll.
+                    List<String> types = new ArrayList<>();
+                    for (RevocationRetries.Retry retry : later.unapplied) types.add(retry.eventType());
+                    Throwable cause = later.getCause();
+                    log.error("ssf-redelivery-limit: SET " + jti + " (" + String.join(", ", types)
+                            + ") could not be applied within " + (MAX_REDELIVERY_AGE_MS / 60_000) + " minutes and is refused; its revocation"
+                            + " is kept and retried at every poll: " + (cause == null ? "unknown" : cause.getClass().getName()));
+                    // The bound is the earlier of the SET's iat and when it
+                    // first failed here (each plus the skew): a provider
+                    // clock far ahead cannot widen it past the arrival.
+                    long arrivalBound = boundAt(firstFailed);
+                    List<RevocationRetries.Retry> kept = new ArrayList<>();
+                    // The sessions this process could not open are the ones
+                    // captured at the SET's first failure (none when that
+                    // failure was forgotten): only those sign-ins go.
+                    for (RevocationRetries.Retry retry : later.unapplied) {
+                        com.iyasec.oidc.RelyingParty.UnreadableSessions captured = new com.iyasec.oidc.RelyingParty.UnreadableSessions();
+                        for (RevocationRetries.Retry first : atFirst) {
+                            if (first.key().equals(retry.key()) && first.captured() != null) {
+                                captured = com.iyasec.oidc.RelyingParty.UnreadableSessions.union(captured, first.captured());
+                            }
+                        }
+                        kept.add(new RevocationRetries.Retry(retry.eventType(), retry.subject(), retry.since(),
+                                Math.min(retry.issuedAtMs(), arrivalBound), captured));
+                    }
+                    retries.keep(kept);
+                    Map<String, Object> problem = new LinkedHashMap<>();
+                    problem.put("err", "invalid_request");
+                    problem.put("description", "the receiver could not apply this event");
+                    synchronized (ack) {
+                        errs.put(jti, problem);
+                    }
+                    progressed++;
+                    forgetRedelivery(jti);
+                } else {
+                    // Neither acknowledged nor refused: the transmitter sends it again.
+                    log.warn("ssf: SET " + jti + " is left for redelivery");
                 }
             } catch (VirtualMachineError err) {
                 throw err;
@@ -405,8 +464,12 @@ public final class SignalsReceiver {
                 synchronized (ack) {
                     if (!ack.contains(jti)) errs.put(jti, problem);
                 }
+                progressed++;
             }
         }
+        // A batch of SETs left for redelivery made no progress: polling again
+        // at once would fetch the same batch, so wait for the interval.
+        if (!sets.isEmpty() && progressed == 0) return false;
         return payload.get("moreAvailable") == Boolean.TRUE;
     }
 
@@ -450,6 +513,9 @@ public final class SignalsReceiver {
         }
         Map<String, Object> events = map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new OidcError("validation", "the SET carries no events");
+        List<RevocationRetries.Retry> unapplied = new ArrayList<>();
+        long issuedAtMs = revocationBound(payload.get("iat"));
+        Throwable unappliedCause = null;
         for (Map.Entry<String, Object> entry : events.entrySet()) {
             String eventType = entry.getKey();
             Map<String, Object> eventBody = map(entry.getValue());
@@ -473,14 +539,27 @@ public final class SignalsReceiver {
                     throw err;
                 } catch (Throwable err) {
                     Caught.error(err);
-                    log.error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err);
+                    log.error("ssf: onEndSessions threw for " + eventType + " (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                     event.put("ended", false);
                 }
-                if (event.get("ended") == Boolean.TRUE) {
-                    for (String localId : sessions) {
-                        Map<String, Object> gone = index.take(localId);
-                        if (gone != null) subjectGone(gone);
-                    }
+                // Out of this process's index whether or not the callback
+                // threw: the event ends them, and the cache removal below
+                // runs either way.
+                for (String localId : sessions) {
+                    Map<String, Object> gone = index.take(localId);
+                    if (gone != null) subjectGone(gone);
+                }
+            }
+            if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
+                com.iyasec.oidc.RelyingParty.UnreadableSessions unreadable = new com.iyasec.oidc.RelyingParty.UnreadableSessions();
+                try {
+                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions, true, Long.MAX_VALUE, null, unreadable));
+                } catch (Redeliver later) {
+                    // The handlers still run now; the redelivery runs them
+                    // again (delivery is at least once).
+                    unapplied.add(new RevocationRetries.Retry(eventType, subject, retries.now(), issuedAtMs, unreadable));
+                    unappliedCause = later.getCause();
+                    event.put("cacheRemoved", 0);
                 }
             }
             List<Consumer<Map<String, Object>>> called = new ArrayList<>();
@@ -493,20 +572,241 @@ public final class SignalsReceiver {
                     throw err;
                 } catch (Throwable err) {
                     Caught.error(err);
-                    log.error("ssf: a handler for " + eventType + " threw (SET " + jti + " is still acknowledged): " + err);
+                    log.error("ssf: a handler for " + eventType + " threw (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                 }
             }
         }
+        if (!unapplied.isEmpty()) {
+            long iatMs = payload.get("iat") instanceof Number iat && iat.longValue() >= 0 && iat.longValue() < Long.MAX_VALUE / 1000
+                    ? iat.longValue() * 1000 : -1;
+            throw new Redeliver(unappliedCause, unapplied, iatMs);
+        }
     }
 
+    /**
+     * Removes the cached tokens an event revokes, through the relying
+     * party's store: CAEP {@code session-revoked} by the provider session
+     * when the subject names one, otherwise (and for every other revoking
+     * event) every session of the person. The local sessions this
+     * process's index matched go too. Returns how many entries went.
+     */
+    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds, boolean loud, long createdAtOrBefore,
+            com.iyasec.oidc.RelyingParty.UnreadableSessions captured, com.iyasec.oidc.RelyingParty.UnreadableSessions unreadable) {
+        String sid = subject.get("idpSession") instanceof String text ? text : null;
+        String person = subject.get("person") instanceof String text ? text : null;
+        String email = subject.get("email") instanceof String text ? text : null;
+        // The sessions this process's own index matched go first, whatever
+        // happens to the store's index below. One that cannot be removed
+        // now does not stop the others or the store's pass; the SET is left
+        // for redelivery once, at the end. onEndSessions was told about all
+        // of them before any was removed (handle()), so a redelivery that no
+        // longer finds the ones already removed loses nothing.
+        RuntimeException localFailure = null;
+        for (String localId : localIds) {
+            try {
+                relyingParty.revokeCachedSession(localId, createdAtOrBefore, captured, unreadable);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (localFailure == null) localFailure = err;
+            }
+        }
+        try {
+            int removed;
+            if (sid != null && Events.EVENT.get("sessionRevoked").equals(eventType)) {
+                removed = relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore, captured, unreadable);
+            } else if (sid != null && person == null && email == null) {
+                // An account-wide event naming only a provider session ends
+                // every session of the people it belongs to: those this
+                // process's own index knows, and those the store names.
+                removed = relyingParty.revokeCachedSessionsOfOwners(sid, index.ownersOfIdpSession(sid), createdAtOrBefore,
+                        captured, unreadable);
+            } else {
+                removed = relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore, captured, unreadable);
+            }
+            if (localFailure != null) throw localFailure;
+            return removed;
+        } catch (RuntimeException err) {
+            // The store's index could not be read here (a key this process
+            // does not hold yet, a provider that failed): the SET is left
+            // unacknowledged, so the transmitter delivers it again.
+            Caught.error(err);
+            if (loud) log.error("ssf: removing the cached tokens for " + eventType + " failed, the SET is left for redelivery: " + err);
+            throw new Redeliver(err, List.of());
+        }
+    }
+
+    /** How long a SET is left for redelivery, from its first delivery, before it is refused. */
+    public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
+    /** How many first failures are remembered, and how many evicted jti; package-private so a test can make it small. */
+    int redeliveriesRemembered = 10_000;
+    /** The jti evicted from {@link #redeliveries}: past the bound, never given a fresh window. Bounded the same way. */
+    private final java.util.LinkedHashSet<String> evictedRedeliveries = new java.util.LinkedHashSet<>();
+    /** jti to {attempts, first seen}; bounded, oldest first. */
+    private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
+    /** jti to what its first failure could not apply, with the sessions it could not open then; bounded with {@link #redeliveries}. */
+    private final java.util.HashMap<String, List<RevocationRetries.Retry>> firstUnapplied = new java.util.HashMap<>();
+
+    /**
+     * Counts a failed delivery; at the limit, answers when the SET first
+     * failed here, else -1. A jti whose first failure was evicted from the
+     * bounded map is past the limit at once (its first failure is not known,
+     * so now stands for it): it is never given a fresh window.
+     */
+    long redeliveryExhaustedSince(String jti, long iatMs) {
+        return redeliveryExhaustedSince(jti, iatMs, List.of(), new ArrayList<>());
+    }
+
+    /**
+     * As {@link #redeliveryExhaustedSince(String, long)}, remembering what
+     * the first failure could not apply and handing it back in
+     * {@code atFirst} (empty when that failure was forgotten).
+     */
+    long redeliveryExhaustedSince(String jti, long iatMs, List<RevocationRetries.Retry> unapplied,
+            List<RevocationRetries.Retry> atFirst) {
+        long now = retries.now();
+        synchronized (redeliveries) {
+            if (evictedRedeliveries.remove(jti)) return now;
+            // The capture is the first failure's, unless that one could not
+            // read the lists: then the first delivery that could takes its place.
+            List<RevocationRetries.Retry> before = firstUnapplied.get(jti);
+            if (!redeliveries.containsKey(jti) || (before != null && !allListed(before) && allListed(unapplied))) {
+                firstUnapplied.put(jti, List.copyOf(unapplied));
+            }
+            long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
+            seen[0]++;
+            List<RevocationRetries.Retry> first = firstUnapplied.get(jti);
+            if (first != null) atFirst.addAll(first);
+            while (redeliveries.size() > redeliveriesRemembered) {
+                String oldest = redeliveries.keySet().iterator().next();
+                redeliveries.remove(oldest);
+                firstUnapplied.remove(oldest);
+                evictedRedeliveries.add(oldest);
+                while (evictedRedeliveries.size() > redeliveriesRemembered) {
+                    evictedRedeliveries.remove(evictedRedeliveries.iterator().next());
+                }
+            }
+            // The SET's own age is a floor: one whose first failure here was
+            // forgotten altogether (evicted from both bounded maps) is still
+            // past the bound once its iat is older than it.
+            boolean old = iatMs >= 0 && now - iatMs > MAX_REDELIVERY_AGE_MS;
+            return old || now - seen[1] >= MAX_REDELIVERY_AGE_MS ? seen[1] : -1;
+        }
+    }
+
+    private static boolean allListed(List<RevocationRetries.Retry> unapplied) {
+        for (RevocationRetries.Retry retry : unapplied) {
+            if (retry.captured() == null || !retry.captured().listed()) return false;
+        }
+        return true;
+    }
+
+    private void forgetRedelivery(String jti) {
+        synchronized (redeliveries) {
+            redeliveries.remove(jti);
+            firstUnapplied.remove(jti);
+        }
+    }
+
+    /** How far a provider's clock may be ahead of this one, by default, for a revocation applied late. */
+    public static final long DEFAULT_REVOCATION_SKEW_SEC = 60;
+    private final long revocationSkewMs;
+
+    /**
+     * The latest creation time a revocation applied late removes: the end
+     * of the SET's {@code iat} second plus the allowed skew, so a session
+     * signed in just before the event on a clock behind the provider's is
+     * still covered. Without an {@code iat}, now on this receiver's clock
+     * (the system clock unless one was given) plus the skew. Clamped, never
+     * overflowing.
+     */
+    long revocationBound(Object iat) {
+        try {
+            long base = iat instanceof Number seconds
+                    ? Math.addExact(Math.multiplyExact(Math.max(0, seconds.longValue()), 1000L), 999L)
+                    : retries.now();
+            return boundAt(base);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** A time plus the allowed skew, clamped. */
+    private long boundAt(long millis) {
+        try {
+            return Math.addExact(millis, revocationSkewMs);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** At most this many revocations wait to be applied again; the oldest goes first. */
+    public static final int MAX_RETRIES = 10_000;
+    /** How long a retry is kept when the cache has no absolute lifetime: the default lifetime. */
+    private static final long RETRY_FALLBACK_MS = 30L * 24 * 3600 * 1000;
+
+    /** Applies the revocations kept for retry again; each poll calls it. */
+    private void applyRetries() {
+        if (relyingParty == null) return;
+        long keep = relyingParty.cacheAbsoluteLifetimeSec() > 0 ? relyingParty.cacheAbsoluteLifetimeSec() * 1000 : RETRY_FALLBACK_MS;
+        retries.apply(keep, retry -> {
+            try {
+                // Past the bound: of the sessions this process cannot open,
+                // only those captured at the first failure go.
+                revokeCached(retry.eventType(), retry.subject(), List.of(), false, retry.issuedAtMs(),
+                        retry.captured() == null ? new com.iyasec.oidc.RelyingParty.UnreadableSessions() : retry.captured(), null);
+                return true;
+            } catch (Redeliver later) {
+                Caught.warn(later);
+                return false;
+            }
+        });
+    }
+
+    /** How many revocations of cached sessions wait to be applied again. */
+    public int retriesPending() {
+        return retries.size();
+    }
+
+    /** A SET that was verified and could not be acted on yet: neither acknowledged nor refused. */
+    static final class Redeliver extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final transient List<RevocationRetries.Retry> unapplied;
+        /** The SET's iat in epoch milliseconds, or -1. */
+        final long iatMs;
+
+        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied) {
+            this(cause, unapplied, -1);
+        }
+
+        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied, long iatMs) {
+            super("left for redelivery", cause);
+            this.unapplied = unapplied;
+            this.iatMs = iatMs;
+        }
+    }
+
+    /**
+     * The local sessions an event names. Only CAEP {@code session-revoked}
+     * is narrowed to the provider session its subject names; an
+     * account-wide event ends every session of the person (by person, then
+     * email), even when its subject also names a provider session. A
+     * subject that names only a provider session ends every session of the
+     * people that session's sign-ins belong to, and only that session's
+     * sign-ins when none is known.
+     */
     private List<String> sessionsFor(String eventType, Map<String, Object> subject) {
         if (Events.EVENT.get("verification").equals(eventType) || Events.EVENT.get("streamUpdated").equals(eventType)) return List.of();
-        if (subject.get("idpSession") instanceof String idp) {
-            List<String> found = index.byIdpSession(idp);
-            if (!found.isEmpty() || Events.EVENT.get("sessionRevoked").equals(eventType)) return found;
-        }
+        String idp = subject.get("idpSession") instanceof String text ? text : null;
+        if (idp != null && Events.EVENT.get("sessionRevoked").equals(eventType)) return index.byIdpSession(idp);
         if (subject.get("person") instanceof String person) return index.byPerson(person);
         if (subject.get("email") instanceof String email) return index.byEmail(email);
+        if (idp != null) {
+            java.util.Set<String> found = new java.util.LinkedHashSet<>(index.byIdpSession(idp));
+            for (String owner : index.ownersOfIdpSession(idp)) found.addAll(index.byPerson(owner));
+            return new ArrayList<>(found);
+        }
         return List.of();
     }
 
@@ -749,8 +1049,11 @@ public final class SignalsReceiver {
             subject.put("sub", sub);
             return subject;
         }
+        // Add Subject uses the email the index lists: one the session says
+        // is not verified is not listed, so it is not sent either.
         Object email = session.get("email");
-        if (email instanceof String text && !text.isEmpty()) {
+        boolean unverified = session.containsKey("emailVerified") && !Boolean.TRUE.equals(session.get("emailVerified"));
+        if (!unverified && email instanceof String text && !text.isEmpty()) {
             Map<String, Object> subject = new LinkedHashMap<>();
             subject.put("format", "email");
             subject.put("email", text.toLowerCase());
@@ -910,6 +1213,8 @@ public final class SignalsReceiver {
         private String description;
         private long pollIntervalMs = 5000;
         private int maxEvents = 50;
+        private java.util.function.LongSupplier clock;
+        private long revocationSkewSec = DEFAULT_REVOCATION_SKEW_SEC;
         private Log log;
         private Consumer<String> onError;
         private boolean addSubjects = true;
@@ -963,6 +1268,19 @@ public final class SignalsReceiver {
          */
         public Builder maxEvents(int maxEvents) { this.maxEvents = checkedMaxEvents(maxEvents); return this; }
         public Builder log(Log log) { this.log = log; return this; }
+        /**
+         * The clock, in epoch milliseconds, the redelivery bound and the retry
+         * list are measured with; the system clock by default. For tests, and
+         * for an application with a clock of its own.
+         */
+        public Builder clock(java.util.function.LongSupplier millis) { this.clock = millis; return this; }
+        /**
+         * How far the provider's clock may be ahead of this one, in seconds,
+         * when a revocation is applied late: sessions created up to this long
+         * after the SET's {@code iat} are removed too. Default
+         * {@value SignalsReceiver#DEFAULT_REVOCATION_SKEW_SEC}.
+         */
+        public Builder revocationClockSkewSec(long seconds) { this.revocationSkewSec = seconds; return this; }
 
         /**
          * Where a failed subject call or a refused stream update is reported.

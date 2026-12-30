@@ -36,6 +36,10 @@ public final class MemorySessionIndex {
         }
         Map<String, Object> stored = new LinkedHashMap<>();
         session.forEach((key, value) -> stored.put(key, value));
+        // An email is matched only when verified: a session that says its
+        // email is not ({@code "emailVerified"} present and not true) is
+        // not listed under it.
+        if (stored.containsKey("emailVerified") && !Boolean.TRUE.equals(stored.get("emailVerified"))) stored.remove("email");
         if (stored.get("email") instanceof String email) stored.put("email", email.toLowerCase());
         Map<String, Object> previous = sessions.put(localId, stored);
         return previous == null ? null : new LinkedHashMap<>(previous);
@@ -86,11 +90,24 @@ public final class MemorySessionIndex {
         return find(session -> idpSession.equals(session.get("idpSession")));
     }
 
+    /** The people whose followed sign-ins are in one provider session. */
+    public synchronized List<String> ownersOfIdpSession(String idpSession) {
+        java.util.Set<String> owners = new java.util.LinkedHashSet<>();
+        for (String localId : find(session -> idpSession.equals(session.get("idpSession")))) {
+            Map<String, Object> session = sessions.get(localId);
+            if (session != null && session.get("person") instanceof String person && !person.isEmpty()) owners.add(person);
+        }
+        return new ArrayList<>(owners);
+    }
+
     public static Map<String, Object> trackedFromLogin(String localId, RelyingParty.Login login, Date expiresAt) {
         Map<String, Object> session = new LinkedHashMap<>();
         session.put("localId", localId);
         session.put("person", login.subject);
-        if (login.email != null) session.put("email", login.email);
+        // An email is matched only when verified.
+        if (login.email != null && login.claims != null && Boolean.TRUE.equals(login.claims.get("email_verified"))) {
+            session.put("email", login.email);
+        }
         if (login.sid != null) session.put("idpSession", login.sid);
         if (expiresAt != null) session.put("expiresAt", expiresAt);
         return session;

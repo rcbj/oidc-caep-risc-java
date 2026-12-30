@@ -718,12 +718,18 @@ class SignalsReceiverTest {
     }
 
     static String deliver(String eventType, Map<String, Object> subId, Map<String, Object> extra, KeyPair key, String aud, String iss) throws Exception {
+        return deliverAt(eventType, subId, extra, key, aud, iss, System.currentTimeMillis() / 1000);
+    }
+
+    /** As {@link #deliver}, with the SET's {@code iat} in seconds. */
+    static String deliverAt(String eventType, Map<String, Object> subId, Map<String, Object> extra, KeyPair key, String aud, String iss,
+            long iat) throws Exception {
         String jti = UUID.randomUUID().toString();
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("iss", iss == null ? stub.base : iss);
         payload.put("aud", aud == null ? "my-app" : aud);
         payload.put("jti", jti);
-        payload.put("iat", System.currentTimeMillis() / 1000);
+        payload.put("iat", iat);
         payload.put("sub_id", subId);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("event_timestamp", 1);
@@ -829,7 +835,7 @@ class SignalsReceiverTest {
                 }
                 Map<String, Object> sets;
                 synchronized (stub.queue) { sets = new LinkedHashMap<>(stub.queue); }
-                json(exchange, 200, Map.of("sets", sets, "moreAvailable", false));
+                json(exchange, 200, Map.of("sets", sets, "moreAvailable", stub.moreAvailable));
                 return;
             }
             json(exchange, 404, Map.of("error", "not_found"));
@@ -898,6 +904,8 @@ class SignalsReceiverTest {
         volatile String base = "";
         volatile String authorization = "";
         volatile int created;
+        /** What a poll answers as moreAvailable. */
+        volatile boolean moreAvailable;
         final Map<String, String> queue = new LinkedHashMap<>();
         final List<String> acked = new CopyOnWriteArrayList<>();
         final Map<String, Object> errs = new java.util.concurrent.ConcurrentHashMap<>();

@@ -18,6 +18,16 @@ public final class Events {
     public static final List<String> RISC_EVENTS = new ArrayList<>();
     public static final List<String> DEFAULT_EVENTS_REQUESTED;
     public static final List<String> DEFAULT_ENDING_EVENTS;
+    /**
+     * The events that remove the person's cached tokens through the relying
+     * party's store, when the receiver was given {@code .relyingParty(rp)}
+     * (docs/token-cache.md). The next request refreshes or signs in again.
+     * They are acted on whenever they are delivered; RISC
+     * {@code identifier-changed} is not in {@link #DEFAULT_EVENTS_REQUESTED}
+     * (adding it would change every existing stream on upgrade), so an
+     * application that wants it names it in {@code eventsRequested}.
+     */
+    public static final List<String> CACHE_REVOKING_EVENTS;
 
     static {
         put("sessionRevoked", CAEP + "session-revoked");
@@ -51,6 +61,10 @@ public final class Events {
         DEFAULT_ENDING_EVENTS = List.of(
                 EVENT.get("sessionRevoked"), EVENT.get("accountDisabled"), EVENT.get("accountPurged"),
                 EVENT.get("credentialCompromise"), EVENT.get("sessionsRevoked"));
+        CACHE_REVOKING_EVENTS = List.of(
+                EVENT.get("sessionRevoked"), EVENT.get("credentialChange"), EVENT.get("tokenClaimsChange"),
+                EVENT.get("sessionsRevoked"), EVENT.get("accountDisabled"), EVENT.get("accountPurged"),
+                EVENT.get("credentialCompromise"), EVENT.get("identifierChanged"));
     }
 
     private Events() {}

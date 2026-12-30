@@ -60,7 +60,7 @@ When `acr_values` is requested, the ID token from the code exchange must carry `
 
 ## The sign-in token cache
 
-`complete(query, transaction, sessionId)` keeps the sign-in's tokens under the application's session identifier. `complete(query, transaction)` keeps them under a new random handle, returned as `Login.sessionId`. `sessionAccessToken(sessionId)` returns the cached access token while it has more than 30 seconds left, and otherwise refreshes it (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh removes the entry and throws `OidcError` with code `session`. `removeSession(sessionId)` clears the entry: call it on sign-out and from the receiver's `onEndSessions` callback (a CAEP `session-revoked`). The default store is `MemorySessionStore`; `rp.sessionStore(store)` installs any `SessionStore`, for example one shared by several processes.
+`complete(query, transaction, sessionId)` keeps the sign-in's tokens under the application's session identifier. `complete(query, transaction)` keeps them under a new random handle, returned as `Login.sessionId`. `sessionAccessToken(sessionId)` returns the cached access token while it has more than 30 seconds left, and otherwise refreshes it (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh removes the entry and throws `OidcError` with code `session`. `removeSession(sessionId)` clears the entry: call it on sign-out and from the receiver's `onEndSessions` callback (a CAEP `session-revoked`). The default store is `MemorySessionStore`; `rp.sessionStore(store)` installs any `SessionStore`, for example one shared by several processes, and `rp.sessionStore(store, keys)` seals its entries. Entries are encrypted, kept under hashed slots, expire after 24 hours idle or 30 days (`tokenCache`), and are removed on Shared Signals events by a receiver built with `.relyingParty(rp)`: **[docs/token-cache.md](docs/token-cache.md)** lists every option and default.
 
 ```java
 RelyingParty.Login who = rp.complete(query, request, localSessionId);
@@ -73,9 +73,9 @@ Map<String, Object> claims = rp.userinfo(token.accessToken, token.tokenType, who
 One `RelyingParty` serves every user of a web application: share it across request threads. `authorize`, `complete`, `sessionAccessToken`, `removeSession`, `refresh`, `clientCredentials`, `userinfo`, `decide` and `decideSession` may be called concurrently, for the same session or for different ones.
 
 - An authorization code is accepted once, however many threads present it.
-- `sessionAccessToken` and `removeSession` take the same lock for a session, so a sign-out (or a `session-revoked`) during a refresh wins: the refresh cannot put the tokens back.
+- `sessionAccessToken` refreshes a session once however many threads ask, and writes the result by compare-and-set, so a sign-out (or a `session-revoked`) during a refresh wins: the refresh cannot put the tokens back.
 - The provider's JWKS and the client credentials token are cached and refreshed single-flight: concurrent callers share one request.
-- `MemorySessionStore` is thread-safe. A `SessionStore` you install must be too; the relying party serialises its writes for one session, not across sessions.
+- `MemorySessionStore` is thread-safe. A `SessionStore` you install must be too, and should implement `compareAndSet` with its own conditional write ([docs/token-cache.md](docs/token-cache.md#refresh)).
 
 One `SignalsReceiver` serves the application as well. `track` and `untrack` may be called from request threads while it polls; `start`, `stop` and `pollOnce` may be called from any thread, and concurrent calls to `start` make one stream and one poll loop. `onEndSessions` and the event handlers run on the poll thread, so what they touch must be thread-safe. Register handlers with `on` before `start`. `MemorySessionIndex` is thread-safe.
 

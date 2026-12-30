@@ -129,7 +129,7 @@ class PepWiringTest {
                 assertEquals("no signed-in session", none.why());
                 assertEquals(403, none.httpStatus());
             }
-            rp.sessionStore().put("s1", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
+            rp.storeSession("s1", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
                     System.currentTimeMillis() + 60_000L, "openid"));
             Decision live = rp.decideSession("s1", access, Map.of("email", "a@x.test"));
             assertEquals(Decision.Kind.UNAVAILABLE, live.kind(), "a live session is asked");
@@ -143,7 +143,7 @@ class PepWiringTest {
         }
         // Without a pep section a live session is Unavailable, an ended one Denied.
         RelyingParty plain = RelyingParty.create(party(null));
-        plain.sessionStore().put("s2", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
+        plain.storeSession("s2", new SessionTokens("0b6e-uuid", "at", "Bearer", null, "not-a-jws",
                 System.currentTimeMillis() + 60_000L, "openid"));
         assertEquals("no pep section is configured", plain.decideSession("s2", Access.of("read", "order", "42")).why());
         assertEquals("no signed-in session", plain.decideSession("gone", Access.of("read", "order", "42")).why());

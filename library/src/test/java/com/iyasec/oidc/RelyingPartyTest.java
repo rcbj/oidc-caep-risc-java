@@ -633,17 +633,17 @@ class RelyingPartyTest {
         stub.expiresIn = 20;
         Signed shortLived = signIn(rp);
         assertNotNull(shortLived.login.sessionId, "complete() without an identifier returns a handle");
-        assertNotNull(rp.sessionStore().get(shortLived.login.sessionId));
+        assertNotNull(rp.sessionTokens(shortLived.login.sessionId));
         RelyingParty.Credentials renewed = rp.sessionAccessToken(shortLived.login.sessionId);
         assertNotEquals(shortLived.login.accessToken, renewed.accessToken);
         assertEquals(rp.dpop().thumbprint(), proof("/token", "refresh_token").get("jkt"));
-        assertEquals(renewed.accessToken, rp.sessionStore().get(shortLived.login.sessionId).accessToken());
+        assertEquals(renewed.accessToken, rp.sessionTokens(shortLived.login.sessionId).accessToken());
         assertEquals("user-1", rp.userinfo(renewed.accessToken, renewed.tokenType, "user-1").get("sub"));
 
         stub.refresh.clear();
         OidcError refused = assertThrows(OidcError.class, () -> rp.sessionAccessToken(shortLived.login.sessionId));
         assertEquals("session", refused.code);
-        assertNull(rp.sessionStore().get(shortLived.login.sessionId), "a failed refresh removes the entry");
+        assertNull(rp.sessionTokens(shortLived.login.sessionId), "a failed refresh removes the entry");
 
         rp.removeSession("app-session-1");
         assertMessage("no tokens", () -> rp.sessionAccessToken("app-session-1"));
@@ -672,12 +672,17 @@ class RelyingPartyTest {
         RelyingParty rp = RelyingParty.create(config()).sessionStore(store);
         RelyingParty.Transaction request = rp.authorize();
         RelyingParty.Login login = rp.complete(query(manual(request.url).location), request, "s-9");
-        assertEquals("user-1", shared.get("s-9").subject());
-        assertEquals("Bearer", shared.get("s-9").tokenType());
+        // An application store with no key provider: unsealed as before,
+        // under the SHA-256 slot of the session id (docs/token-cache.md).
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "s-9");
+        assertEquals("user-1", shared.get(slot).subject());
+        assertEquals("Bearer", shared.get(slot).tokenType());
         assertEquals(login.accessToken, rp.sessionAccessToken("s-9").accessToken);
         rp.removeSession("s-9");
-        assertTrue(shared.isEmpty());
-        assertEquals(List.of("put s-9", "get s-9", "remove s-9"), calls);
+        assertTrue(shared.isEmpty(), "the session and its index entries are gone: " + shared.keySet());
+        assertTrue(calls.contains("put " + slot));
+        assertTrue(calls.contains("remove " + slot));
+        assertTrue(calls.stream().noneMatch(call -> call.contains("s-9")), "the raw id never reaches the store: " + calls);
     }
 
     static Map<String, Object> proof(String path, String grant) {
@@ -967,10 +972,17 @@ class RelyingPartyTest {
                 }
                 Map<String, String> row = new LinkedHashMap<>();
                 // login_hint names the person, so several users can sign in at once.
-                String who = params.getOrDefault("login_hint", "");
+                // A login_hint "name~n" signs the same person in under a
+                // provider session of its own ("sid-name~n"); "name^s" signs
+                // them in under the provider session "sid-s", which several
+                // people may share.
+                String hint = params.getOrDefault("login_hint", "");
+                String shared = hint.contains("^") ? hint.substring(hint.indexOf('^') + 1) : null;
+                String bare = shared == null ? hint : hint.substring(0, hint.indexOf('^'));
+                String who = bare.contains("~") ? bare.substring(0, bare.indexOf('~')) : bare;
                 row.put("sub", who.isEmpty() ? "user-1" : who);
                 row.put("email", (who.isEmpty() ? "user-1" : who) + "@example.com");
-                row.put("sid", who.isEmpty() ? "sid-1" : "sid-" + who);
+                row.put("sid", shared != null ? "sid-" + shared : hint.isEmpty() ? "sid-1" : "sid-" + hint);
                 row.put("nonce", params.getOrDefault("nonce", ""));
                 row.put("redirect", redirect);
                 row.put("challenge", challenge);
@@ -1002,6 +1014,7 @@ class RelyingPartyTest {
                     return;
                 }
                 if ("refresh_token".equals(grant)) {
+                    stub.refreshHits.incrementAndGet();
                     java.util.concurrent.CountDownLatch arrived = stub.refreshArrived;
                     if (arrived != null) {
                         arrived.countDown();
@@ -1085,6 +1098,8 @@ class RelyingPartyTest {
         if (row.get("acr") != null) payload.put("acr", row.get("acr"));
         payload.put("nonce", row.get("nonce"));
         payload.put("email", row.get("email"));
+        // A login_hint starting "unverified" signs in a person whose email is not verified.
+        payload.put("email_verified", !row.get("sub").startsWith("unverified"));
         payload.put("name", "Demo User");
         payload.put("preferred_username", row.get("sub"));
         payload.put("sid", row.get("sid"));
@@ -1338,6 +1353,7 @@ class RelyingPartyTest {
         final java.util.concurrent.atomic.AtomicLong serial = new java.util.concurrent.atomic.AtomicLong();
         final java.util.concurrent.atomic.AtomicInteger jwksHits = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger clientCredentialHits = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger refreshHits = new java.util.concurrent.atomic.AtomicInteger();
         volatile long jwksDelayMs;
         volatile long tokenDelayMs;
         /** When set, a refresh_token request counts it down and waits for refreshRelease. */
