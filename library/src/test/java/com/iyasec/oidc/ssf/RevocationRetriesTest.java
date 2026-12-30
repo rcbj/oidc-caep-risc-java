@@ -118,11 +118,21 @@ class RevocationRetriesTest {
         SignalsReceiver receiver = SignalsReceiver.builder("https://transmitter.example", (ids, event) -> {})
                 .log(QUIET).clock(clock::get).build();
         receiver.redeliveriesRemembered = 1;
-        assertEquals(-1, receiver.redeliveryExhaustedSince("A"), "A's first failure");
-        assertEquals(-1, receiver.redeliveryExhaustedSince("B"), "B's first failure evicts A");
+        assertEquals(-1, receiver.redeliveryExhaustedSince("A", -1), "A's first failure");
+        assertEquals(-1, receiver.redeliveryExhaustedSince("B", -1), "B's first failure evicts A");
         clock.addAndGet(1_000);
-        assertEquals(clock.get(), receiver.redeliveryExhaustedSince("A"), "A has no fresh window: it is refused now");
-        assertEquals(-1, receiver.redeliveryExhaustedSince("C"), "a new jti still gets its window");
+        assertEquals(clock.get(), receiver.redeliveryExhaustedSince("A", -1), "A has no fresh window: it is refused now");
+        assertEquals(-1, receiver.redeliveryExhaustedSince("C", -1), "a new jti still gets its window");
+    }
+
+    @Test
+    void aSetWhoseIatIsOlderThanTheBoundIsPastItAtOnce() {
+        AtomicLong clock = new AtomicLong(100_000_000);
+        SignalsReceiver receiver = SignalsReceiver.builder("https://transmitter.example", (ids, event) -> {})
+                .log(QUIET).clock(clock::get).build();
+        assertEquals(clock.get(), receiver.redeliveryExhaustedSince("old", clock.get() - SignalsReceiver.MAX_REDELIVERY_AGE_MS - 1));
+        assertEquals(-1, receiver.redeliveryExhaustedSince("fresh", clock.get() - 1_000));
+        assertEquals(-1, receiver.redeliveryExhaustedSince("no-iat", -1));
     }
 
     @Test

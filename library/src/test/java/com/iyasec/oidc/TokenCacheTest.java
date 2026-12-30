@@ -757,6 +757,7 @@ class TokenCacheTest {
     /** A revocation whose SET was refused at the redelivery limit is kept and applied once it can be. */
     @Test
     void aRevocationRefusedAtTheLimitIsAppliedLater() throws Exception {
+        AtomicLong receiverClock = new AtomicLong(System.currentTimeMillis());
         String issuer = SignalsReceiverTest.stub.base;
         AppStore store = new AppStore();
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
@@ -769,6 +770,7 @@ class TokenCacheTest {
         SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
                 .headers(() -> Map.of("authorization", "Bearer app-token"))
                 .relyingParty(worker)
+                .clock(receiverClock::get)
                 .pollIntervalMs(60_000)
                 .log(SignalsReceiverTest.quiet())
                 .build();
@@ -781,7 +783,10 @@ class TokenCacheTest {
         }
         String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
                 Map.of("format", "iss_sub", "iss", issuer, "sub", "gina"), null, SignalsReceiverTest.signing, null, null);
-        for (int i = 0; i < SignalsReceiver.MAX_REDELIVERIES + 1; i++) receiver.pollOnce();
+        receiver.pollOnce();
+        receiverClock.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        receiver.pollOnce();
         assertTrue(SignalsReceiverTest.stub.errs.containsKey(jti), "the SET was refused at the limit");
         assertEquals(1, receiver.retriesPending());
         receiver.pollOnce();
@@ -925,18 +930,75 @@ class TokenCacheTest {
         assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti));
     }
 
-    /** A provider clock far ahead cannot widen a late revocation past when the SET first failed here. */
+    /** An account-wide event ends every session of the person, even when its subject also names one provider session. */
     @Test
-    void aLateRevocationIsBoundedByTheFirstFailureNotAnIatInTheFuture() throws Exception {
+    void anAccountWideEventWithAComplexSubjectEndsEverySessionOfThePerson() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .endOn(List.of(Events.EVENT.get("credentialChange"), Events.EVENT.get("sessionRevoked")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("rhea-1", "rhea", "IDP-R1"));
+        receiver.track(SignalsReceiverTest.session("rhea-2", "rhea", "IDP-R2"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        Map<String, Object> complex = Map.of("format", "complex",
+                "user", Map.of("format", "iss_sub", "iss", issuer, "sub", "urn:uuid:rhea"),
+                "session", Map.of("format", "opaque", "id", "IDP-R1"));
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"), complex, null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti));
+        assertEquals(java.util.Set.of("rhea-1", "rhea-2"), java.util.Set.copyOf(ended), "every session of the person");
+    }
+
+    /** CAEP session-revoked with a complex subject is still narrowed to the provider session it names. */
+    @Test
+    void aSessionRevokedWithAComplexSubjectEndsOnlyThatSession() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .endOn(List.of(Events.EVENT.get("sessionRevoked")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("sela-1", "sela", "IDP-S1"));
+        receiver.track(SignalsReceiverTest.session("sela-2", "sela", "IDP-S2"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        Map<String, Object> complex = Map.of("format", "complex",
+                "user", Map.of("format", "iss_sub", "iss", issuer, "sub", "urn:uuid:sela"),
+                "session", Map.of("format", "opaque", "id", "IDP-S1"));
+        SignalsReceiverTest.deliver(Events.EVENT.get("sessionRevoked"), complex, null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of("sela-1"), ended);
+    }
+
+    /** A SET whose iat is older than the redelivery bound is past it at its first failure here. */
+    @Test
+    void aSetOlderThanTheBoundIsRefusedAtItsFirstFailure() throws Exception {
         String issuer = SignalsReceiverTest.stub.base;
         AppStore store = new AppStore();
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
         CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
-        Switchable keys = new Switchable(behind, rotated);
-        AtomicLong webClock = new AtomicLong(System.currentTimeMillis());
-        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated).cacheClock(webClock::get);
-        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
-        signInAs(web, "ivy", "ivy-1");
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "tova", "tova-1");
         SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
                 .headers(() -> Map.of("authorization", "Bearer app-token"))
                 .relyingParty(worker)
@@ -950,10 +1012,49 @@ class TokenCacheTest {
         synchronized (SignalsReceiverTest.stub.queue) {
             SignalsReceiverTest.stub.queue.clear();
         }
+        long old = (System.currentTimeMillis() - SignalsReceiver.MAX_REDELIVERY_AGE_MS - 60_000) / 1000;
+        String jti = SignalsReceiverTest.deliverAt(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "tova"), null, SignalsReceiverTest.signing, null, null, old);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(SignalsReceiverTest.stub.errs.containsKey(jti), "refused at its first failure");
+        assertEquals(1, receiver.retriesPending(), "and its revocation kept");
+    }
+
+    /** A provider clock far ahead cannot widen a late revocation past when the SET first failed here. */
+    @Test
+    void aLateRevocationIsBoundedByTheFirstFailureNotAnIatInTheFuture() throws Exception {
+        AtomicLong receiverClock = new AtomicLong(System.currentTimeMillis());
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        Switchable keys = new Switchable(behind, rotated);
+        AtomicLong webClock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated).cacheClock(webClock::get);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        signInAs(web, "ivy", "ivy-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .clock(receiverClock::get)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
         long dayAhead = System.currentTimeMillis() / 1000 + 86_400;
         SignalsReceiverTest.deliverAt(Events.EVENT.get("credentialChange"),
                 Map.of("format", "iss_sub", "iss", issuer, "sub", "ivy"), null, SignalsReceiverTest.signing, null, null, dayAhead);
-        for (int i = 0; i < SignalsReceiver.MAX_REDELIVERIES + 1; i++) receiver.pollOnce();
+        receiver.pollOnce();
+        receiverClock.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        receiver.pollOnce();
         assertEquals(1, receiver.retriesPending());
         webClock.addAndGet(3_600_000);
         signInAs(web, "ivy", "ivy-2");
@@ -967,6 +1068,7 @@ class TokenCacheTest {
     /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */
     @Test
     void redeliveryIsBoundedAndAStuckBatchDoesNotSpin() throws Exception {
+        AtomicLong receiverClock = new AtomicLong(System.currentTimeMillis());
         String issuer = SignalsReceiverTest.stub.base;
         AppStore store = new AppStore();
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
@@ -977,6 +1079,7 @@ class TokenCacheTest {
         SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
                 .headers(() -> Map.of("authorization", "Bearer app-token"))
                 .relyingParty(worker)
+                .clock(receiverClock::get)
                 .pollIntervalMs(60_000)
                 .log(SignalsReceiverTest.quiet())
                 .build();
@@ -992,10 +1095,10 @@ class TokenCacheTest {
         try {
             SignalsReceiverTest.stub.moreAvailable = true;
             assertFalse(receiver.pollOnce(), "a batch that made no progress does not ask for an immediate poll");
-            for (int i = 1; i < SignalsReceiver.MAX_REDELIVERIES; i++) receiver.pollOnce();
-            // Five deliveries have been made; the fifth was refused, and the
-            // refusal is sent with the next poll, not earlier.
-            assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti), "not refused before the fifth delivery");
+            for (int i = 0; i < 6; i++) receiver.pollOnce();
+            assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti), "not refused inside the bound, however often delivered");
+            receiverClock.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+            receiver.pollOnce();
             receiver.pollOnce();
         } finally {
             SignalsReceiverTest.stub.moreAvailable = false;
