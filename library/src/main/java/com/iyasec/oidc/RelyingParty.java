@@ -579,6 +579,19 @@ public final class RelyingParty {
      */
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
             UnreadableSessions captured, UnreadableSessions unreadable) {
+        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, captured, unreadable, null);
+    }
+
+    /**
+     * The pass underneath. With {@code listingsRead} null, a capture that
+     * was missing its listing is marked complete in this pass once every
+     * list it read could be read and filled. With a holder, the caller is
+     * doing several passes over one capture: this pass only fills it and
+     * clears {@code listingsRead[0]} when it could not read or fill a list,
+     * and the caller marks the capture once every pass has read its lists.
+     */
+    private int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
+            UnreadableSessions captured, UnreadableSessions unreadable, boolean[] listingsRead) {
         SessionCache cache = sessions;
         java.util.Set<String> slots = new java.util.LinkedHashSet<>();
         // One pass goes on past whatever it cannot read or remove now, and
@@ -602,18 +615,23 @@ public final class RelyingParty {
         if (unreadable != null) unreadable.noteListing(listRead);
         // Past the bound, a capture taken while the lists could not be read
         // holds nothing: the first listing that can be read becomes it.
+        boolean filled = listRead;
         if (captured != null && !captured.listed() && listRead) {
             for (String slot : slots) {
                 try {
                     String marker = cache.unreadableMarker(slot);
                     if (marker != null) captured.put(slot, marker);
                 } catch (RuntimeException err) {
+                    // Not known whether it is one to capture: the listing
+                    // is not complete, and is read again next time.
                     Caught.warn(err);
+                    filled = false;
                     if (failure[0] == null) failure[0] = err;
                 }
             }
-            captured.markListed();
+            if (filled && listingsRead == null) captured.markListed();
         }
+        if (listingsRead != null && !filled) listingsRead[0] = false;
         // Past the bound, the sign-ins captured at the first failure are
         // tried even when the list that named them cannot be read now.
         Map<String, String> seen = captured == null ? null : captured.snapshot();
@@ -659,8 +677,14 @@ public final class RelyingParty {
                 if (done == SessionCache.Revoked.UNREADABLE && failure[0] == null) {
                     failure[0] = new OidcError("session", "a cached session cannot be opened by this process yet");
                 }
+                if (done == SessionCache.Revoked.RETRY && failure[0] == null) {
+                    failure[0] = new OidcError("session", "a cached session changed while it was being removed");
+                }
             } catch (RuntimeException err) {
+                // Not known whether it was one this process cannot open, so
+                // what this pass captured is not a complete listing.
                 Caught.warn(err);
+                if (unreadable != null) unreadable.noteListing(false);
                 if (failure[0] == null) failure[0] = err;
             }
         }
@@ -699,18 +723,25 @@ public final class RelyingParty {
         RuntimeException failure = null;
         java.util.Set<String> owners = new java.util.LinkedHashSet<>();
         if (knownOwners != null) for (String owner : knownOwners) if (text(owner)) owners.add(owner);
+        // One capture covers every pass below: it is complete only when the
+        // provider session's listing and every owner's lists were read.
+        boolean[] listingsRead = {true};
         try {
             for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
                 try {
                     String owner = cache.subjectOf(slot);
                     if (text(owner)) owners.add(owner);
                 } catch (RuntimeException err) {
+                    // An owner not known yet: found again on redelivery.
                     Caught.warn(err);
+                    listingsRead[0] = false;
+                    if (unreadable != null) unreadable.noteListing(false);
                     if (failure == null) failure = err;
                 }
             }
         } catch (RuntimeException err) {
             Caught.warn(err);
+            listingsRead[0] = false;
             if (unreadable != null) unreadable.noteListing(false);
             if (failure == null) failure = err;
         }
@@ -722,13 +753,17 @@ public final class RelyingParty {
         boolean first = true;
         for (String owner : passes) {
             try {
-                removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore, captured, unreadable);
+                removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore, captured, unreadable,
+                        listingsRead);
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (failure == null) failure = err;
             }
             first = false;
         }
+        // Every listing was read and filled: the capture is complete, and
+        // the next try decides by it (what it does not hold is newer).
+        if (captured != null && !captured.listed() && listingsRead[0]) captured.markListed();
         if (failure != null) {
             throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
                     failure);

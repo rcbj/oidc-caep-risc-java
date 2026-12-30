@@ -973,12 +973,16 @@ class RelyingPartyTest {
                 Map<String, String> row = new LinkedHashMap<>();
                 // login_hint names the person, so several users can sign in at once.
                 // A login_hint "name~n" signs the same person in under a
-                // provider session of its own ("sid-name~n").
+                // provider session of its own ("sid-name~n"); "name^s" signs
+                // them in under the provider session "sid-s", which several
+                // people may share.
                 String hint = params.getOrDefault("login_hint", "");
-                String who = hint.contains("~") ? hint.substring(0, hint.indexOf('~')) : hint;
+                String shared = hint.contains("^") ? hint.substring(hint.indexOf('^') + 1) : null;
+                String bare = shared == null ? hint : hint.substring(0, hint.indexOf('^'));
+                String who = bare.contains("~") ? bare.substring(0, bare.indexOf('~')) : bare;
                 row.put("sub", who.isEmpty() ? "user-1" : who);
                 row.put("email", (who.isEmpty() ? "user-1" : who) + "@example.com");
-                row.put("sid", hint.isEmpty() ? "sid-1" : "sid-" + hint);
+                row.put("sid", shared != null ? "sid-" + shared : hint.isEmpty() ? "sid-1" : "sid-" + hint);
                 row.put("nonce", params.getOrDefault("nonce", ""));
                 row.put("redirect", redirect);
                 row.put("challenge", challenge);

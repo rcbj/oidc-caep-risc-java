@@ -609,6 +609,7 @@ class TokenCacheTest {
         volatile String failPutFor;
 
         public SessionTokens get(String slot) {
+            if (slot.equals(failGetFor)) throw new IllegalStateException("the store is down");
             return map.get(slot);
         }
 
@@ -623,6 +624,15 @@ class TokenCacheTest {
         }
 
         volatile String failRemoveFor;
+        /** A slot whose reads fail, and one whose conditional writes always lose. */
+        volatile String failGetFor;
+        volatile String loseCasFor;
+
+        @Override
+        public boolean compareAndSet(String slot, SessionTokens expected, SessionTokens next) {
+            if (slot.equals(loseCasFor)) return false;
+            return SessionStore.super.compareAndSet(slot, expected, next);
+        }
     }
 
     /** A sign-in that fails to write takes back only what it listed: the session it would have replaced stays listed. */
@@ -1037,6 +1047,69 @@ class TokenCacheTest {
                 "listed after the capture: a newer sign-in, kept, and no failure");
         assertNotNull(web.sessionTokens("nia-3"));
         assertNotNull(web.sessionTokens("nia-4"));
+    }
+
+    /** For an event naming only a provider session, one owner's unreadable list keeps the capture incomplete. */
+    @Test
+    void aCaptureOverTwoOwnersIsCompleteOnlyWhenEveryOwnersListWasRead() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        // ana and bo share the provider session S, readable here; bo then
+        // signs in elsewhere under v2, which seals bo's list where the
+        // worker cannot read it.
+        signInAs(mid, "ana^S", "ana-1");
+        signInAs(mid, "bo^S", "bo-1");
+        signInAs(web, "bo^U", "bo-2");
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class,
+                () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), Long.MAX_VALUE, captured, null));
+        assertFalse(captured.listed(), "bo's list could not be read: the capture is not complete");
+        assertNull(web.sessionTokens("ana-1"));
+        assertNull(web.sessionTokens("bo-1"));
+        assertNotNull(web.sessionTokens("bo-2"), "not deleted unread");
+        // bo's next sign-in here seals the list under v1 again.
+        signInAs(mid, "bo^V", "bo-3");
+        worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
+        assertTrue(captured.listed(), "every listing read: complete");
+        assertNull(web.sessionTokens("bo-2"), "captured at the first listing that could be read");
+    }
+
+    /** A capture whose fill hit a store failure is not complete, and a first failure that hit one is not a read listing. */
+    @Test
+    void aStoreFailureWhileCapturingLeavesTheCaptureIncomplete() throws Exception {
+        FailingStore store = new FailingStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 71, (byte) 72));
+        signInAs(rp, "pia", "pia-1");
+        store.failGetFor = rp.sessionCache().sessionSlot("pia-1");
+        RelyingParty.UnreadableSessions first = new RelyingParty.UnreadableSessions();
+        assertThrows(OidcError.class, () -> rp.revokeCachedSessions("pia", null, null, Long.MAX_VALUE, null, first));
+        assertFalse(first.listed(), "a session that could not be fetched: not a read listing");
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> rp.revokeCachedSessions("pia", null, null, Long.MAX_VALUE, captured, null));
+        assertFalse(captured.listed(), "the fill failed: not complete");
+        store.failGetFor = null;
+        assertEquals(1, rp.revokeCachedSessions("pia", null, null, Long.MAX_VALUE, captured, null));
+        assertTrue(captured.listed());
+    }
+
+    /** A session that keeps changing while it is removed is not reported as kept: the revocation fails and is tried again. */
+    @Test
+    void aSessionThatKeepsChangingFailsTheRevocation() throws Exception {
+        FailingStore store = new FailingStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 73, (byte) 74));
+        signInAs(rp, "quo", "quo-1");
+        store.loseCasFor = rp.sessionCache().sessionSlot("quo-1");
+        OidcError refused = assertThrows(OidcError.class, () -> rp.revokeCachedSessions("quo", null, null));
+        assertEquals("session", refused.code);
+        store.loseCasFor = null;
+        assertEquals(1, rp.revokeCachedSessions("quo", null, null), "tried again, it goes");
     }
 
     /** A revocation applied after its bound leaves an owner's sign-in after the bound. */

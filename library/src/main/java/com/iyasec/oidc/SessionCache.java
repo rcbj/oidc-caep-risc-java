@@ -214,19 +214,22 @@ final class SessionCache {
         /** Kept: signed in after the bound, or a newer sign-in than the one captured. */
         KEPT,
         /** Kept because this process cannot open it, and the revocation is not complete. */
-        UNREADABLE
+        UNREADABLE,
+        /** It kept changing while being removed: the revocation is not complete and is tried again. */
+        RETRY
     }
 
     /**
      * What identifies an unopened entry from one sign-in to the next: its
-     * sign-in marker, or for an envelope written without one, a hash of the
-     * envelope itself. Null when the slot is empty or the entry not sealed.
+     * sign-in marker. Null when the slot is empty, the entry not sealed, or
+     * it was written without a marker (only by a development build before
+     * the marker existed): such an entry is never captured, so a process
+     * that cannot open it keeps it until it expires.
      */
     static String markerOf(SessionTokens stored) {
         if (stored == null || !stored.isSealed()) return null;
         String g = CacheSeal.marker(stored.accessToken());
-        if (g != null) return "g:" + g;
-        return "e:" + Codec.b64UrlEncode(Codec.sha256(stored.accessToken().getBytes(StandardCharsets.UTF_8)));
+        return g == null ? null : "g:" + g;
     }
 
     /**
@@ -280,7 +283,9 @@ final class SessionCache {
                 return Revoked.REMOVED;
             }
         }
-        return Revoked.KEPT;
+        // Lost the race twice: something is writing it now. Not removed and
+        // not decided, so the revocation fails and is tried again.
+        return Revoked.RETRY;
     }
 
     /**
