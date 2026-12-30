@@ -886,6 +886,45 @@ class TokenCacheTest {
         assertEquals(java.util.Set.of("pia-1", "pia-2"), java.util.Set.copyOf(ended));
     }
 
+    /** onEndSessions is told before any removal; when it throws, the removals still run and the SET is acknowledged. */
+    @Test
+    void aThrowingOnEndSessionsStillRemovesTheSessionsAndAcknowledges() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        signInAs(rp, "urn:uuid:quin", "quin-1");
+        signInAs(rp, "urn:uuid:quin", "quin-2");
+        List<String> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {
+                    told.addAll(ids);
+                    assertNotNull(rp.sessionTokens(ids.get(0)), "told before any removal");
+                    throw new IllegalStateException("the application's callback failed");
+                })
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(rp)
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("quin-1", "quin", "IDP-Q1"));
+        receiver.track(SignalsReceiverTest.session("quin-2", "quin", "IDP-Q2"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "urn:uuid:quin"), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(java.util.Set.of("quin-1", "quin-2"), java.util.Set.copyOf(told));
+        assertNull(rp.sessionTokens("quin-1"), "removed although the callback threw");
+        assertNull(rp.sessionTokens("quin-2"));
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti), "and acknowledged");
+        assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti));
+    }
+
     /** A provider clock far ahead cannot widen a late revocation past when the SET first failed here. */
     @Test
     void aLateRevocationIsBoundedByTheFirstFailureNotAnIatInTheFuture() throws Exception {
