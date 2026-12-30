@@ -746,6 +746,16 @@ public final class RelyingParty {
                 try {
                     String owner = cache.subjectOf(slot);
                     if (text(owner)) owners.add(owner);
+                } catch (CacheSeal.KeyUnavailable unavailable) {
+                    // A session in this provider session that cannot be
+                    // opened here: its owner is not known yet. The sid
+                    // listing was read, so the pass below captures the slot
+                    // with its marker and it does not keep the capture from
+                    // completing. Until the capture is complete it is a
+                    // failure, so the revocation is tried again; once it is,
+                    // the slot is decided by the capture.
+                    Caught.warn(unavailable);
+                    if ((captured == null || !captured.listed()) && failure == null) failure = unavailable;
                 } catch (RuntimeException err) {
                     // An owner not known yet: found again on redelivery.
                     Caught.warn(err);

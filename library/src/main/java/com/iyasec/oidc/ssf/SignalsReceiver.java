@@ -1049,8 +1049,11 @@ public final class SignalsReceiver {
             subject.put("sub", sub);
             return subject;
         }
+        // Add Subject uses the email the index lists: one the session says
+        // is not verified is not listed, so it is not sent either.
         Object email = session.get("email");
-        if (email instanceof String text && !text.isEmpty()) {
+        boolean unverified = session.containsKey("emailVerified") && !Boolean.TRUE.equals(session.get("emailVerified"));
+        if (!unverified && email instanceof String text && !text.isEmpty()) {
             Map<String, Object> subject = new LinkedHashMap<>();
             subject.put("format", "email");
             subject.put("email", text.toLowerCase());
