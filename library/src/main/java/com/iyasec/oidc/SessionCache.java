@@ -318,6 +318,23 @@ final class SessionCache {
         return tokens.subject();
     }
 
+    /** What a slot holds now, as stored, or null. */
+    SessionTokens storedOf(String slot) {
+        return store.get(slot);
+    }
+
+    /**
+     * The subject of a session as it was stored in a slot (it may have been
+     * removed since); null when it is not sound.
+     *
+     * @throws CacheSeal.KeyUnavailable when it is sealed under a key this provider cannot give
+     */
+    String subjectOfStored(String slot, SessionTokens stored) {
+        if (stored == null) return null;
+        SessionTokens tokens = decode(slot, stored, new LinkedHashMap<>());
+        return tokens == null ? null : tokens.subject();
+    }
+
     /** Takes a removed session out of the index entries for its subject, sid and email. */
     private void unlist(String slot, SessionTokens tokens, Map<String, Object> extra) {
         if (tokens == null) return;

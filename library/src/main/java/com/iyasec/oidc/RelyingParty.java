@@ -501,6 +501,12 @@ public final class RelyingParty {
         /** The most entries one capture holds. */
         public static final int MAX = 1024;
         private final Map<String, String> markers = new LinkedHashMap<>();
+        /**
+         * Captured sessions removed before their owner could be found, as
+         * they were stored, in memory only: once they can be opened, their
+         * owner's other sessions are revoked under the same cut-off.
+         */
+        private final Map<String, SessionTokens> unresolved = new LinkedHashMap<>();
         /** Whether every listing it was taken from could be read; null until one was tried. */
         private Boolean listed;
 
@@ -544,6 +550,23 @@ public final class RelyingParty {
             return new LinkedHashMap<>(markers);
         }
 
+        synchronized void keepUnresolved(String slot, SessionTokens stored) {
+            if (unresolved.containsKey(slot) || unresolved.size() < MAX) unresolved.put(slot, stored);
+        }
+
+        synchronized Map<String, SessionTokens> unresolvedSnapshot() {
+            return new LinkedHashMap<>(unresolved);
+        }
+
+        synchronized void settle(String slot) {
+            unresolved.remove(slot);
+        }
+
+        /** Whether a removed session's owner is not known yet, so its other sessions are still to be revoked. */
+        public synchronized boolean ownersUnresolved() {
+            return !unresolved.isEmpty();
+        }
+
         /** How many unopened sessions are captured. */
         public synchronized int size() {
             return markers.size();
@@ -554,6 +577,8 @@ public final class RelyingParty {
             UnreadableSessions out = new UnreadableSessions();
             if (b != null) b.snapshot().forEach(out::put);
             if (a != null) a.snapshot().forEach(out::put);
+            if (b != null) b.unresolvedSnapshot().forEach(out::keepUnresolved);
+            if (a != null) a.unresolvedSnapshot().forEach(out::keepUnresolved);
             Boolean la = a == null ? null : a.listedState();
             Boolean lb = b == null ? null : b.listedState();
             if (la != null) out.noteListing(la);
@@ -741,6 +766,24 @@ public final class RelyingParty {
         // provider session's listing and every owner's lists were read.
         boolean[] listingsRead = {true};
         UnreadableSessions fresh = captured != null && !captured.listed() ? new UnreadableSessions() : null;
+        // Sessions removed earlier before their owner could be found: an
+        // owner found now has every other session revoked under the cut-off.
+        java.util.Set<String> resolved = new java.util.LinkedHashSet<>();
+        if (captured != null) {
+            captured.unresolvedSnapshot().forEach((slot, stored) -> {
+                try {
+                    String owner = cache.subjectOfStored(slot, stored);
+                    if (text(owner)) owners.add(owner);
+                    resolved.add(slot);
+                } catch (CacheSeal.KeyUnavailable unavailable) {
+                    // Still not known: tried again at the next retry.
+                    Caught.warn(unavailable);
+                }
+            });
+        }
+        // The captured sessions whose owner cannot be found now, as stored
+        // before this pass removes them.
+        Map<String, SessionTokens> removing = new LinkedHashMap<>();
         try {
             for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
                 try {
@@ -755,7 +798,15 @@ public final class RelyingParty {
                     // failure, so the revocation is tried again; once it is,
                     // the slot is decided by the capture.
                     Caught.warn(unavailable);
-                    if ((captured == null || !captured.listed()) && failure == null) failure = unavailable;
+                    if (captured == null || !captured.listed()) {
+                        if (failure == null) failure = unavailable;
+                    } else {
+                        SessionTokens stored = cache.storedOf(slot);
+                        String marker = captured.snapshot().get(slot);
+                        if (stored != null && marker != null && marker.equals(SessionCache.markerOf(stored))) {
+                            removing.put(slot, stored);
+                        }
+                    }
                 } catch (RuntimeException err) {
                     // An owner not known yet: found again on redelivery.
                     Caught.warn(err);
@@ -790,6 +841,18 @@ public final class RelyingParty {
         // the capture, and the next try decides by it (what it does not
         // hold is newer). Until then nothing unread is deleted.
         if (fresh != null && listingsRead[0]) captured.completeFrom(fresh);
+        if (captured != null) {
+            // The named session still ends; what it held is kept so its
+            // owner can be found once it can be opened, and the revocation
+            // stays pending until then.
+            removing.forEach((slot, stored) -> {
+                if (!stored.equals(cache.storedOf(slot))) captured.keepUnresolved(slot, stored);
+            });
+            if (failure == null) for (String slot : resolved) captured.settle(slot);
+            if (failure == null && captured.ownersUnresolved()) {
+                failure = new OidcError("session", "the owner of a removed cached session is not known yet");
+            }
+        }
         if (failure != null) {
             throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
                     failure);

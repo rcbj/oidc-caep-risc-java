@@ -1124,32 +1124,144 @@ class TokenCacheTest {
         assertNotNull(web.sessionTokens("dee-3"), "signed in after the bound");
     }
 
-    /** Add Subject uses the email the index lists. */
+    /** Add Subject uses the email the index lists, for a sign-in tracked while polling. */
     @Test
     void addSubjectSendsNoEmailTheSessionSaysIsNotVerified() throws Exception {
         String issuer = SignalsReceiverTest.stub.base;
-        int before = SignalsReceiverTest.stub.subjectCalls.size();
         SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
                 .headers(() -> Map.of("authorization", "Bearer app-token"))
                 .pollIntervalMs(60_000)
                 .log(SignalsReceiverTest.quiet())
                 .build();
+        receiver.start();
+        try {
+            int before = SignalsReceiverTest.stub.subjectCalls.size();
+            Map<String, Object> said = new java.util.LinkedHashMap<>();
+            said.put("localId", "ned-1");
+            said.put("email", "ned@example.com");
+            said.put("emailVerified", false);
+            receiver.track(said);
+            Map<String, Object> verified = new java.util.LinkedHashMap<>();
+            verified.put("localId", "ola-1");
+            verified.put("email", "ola@example.com");
+            verified.put("emailVerified", true);
+            receiver.track(verified);
+            String sent = String.valueOf(SignalsReceiverTest.stub.subjectCalls.stream().skip(before)
+                    .filter(call -> "/ssf/subjects:add".equals(call.get("path"))).toList());
+            assertFalse(sent.contains("ned@example.com"), "no email Add Subject for an unverified email: " + sent);
+            assertTrue(sent.contains("ola@example.com"), "a verified one is sent: " + sent);
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /** The same for the sign-ins an application's own index already follows when polling starts. */
+    @Test
+    void addSubjectAtTheStartSendsNoEmailAnApplicationsIndexSaysIsNotVerified() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        com.iyasec.oidc.ssf.MemorySessionIndex index = new com.iyasec.oidc.ssf.MemorySessionIndex();
         Map<String, Object> said = new java.util.LinkedHashMap<>();
-        said.put("localId", "ned-1");
-        said.put("email", "ned@example.com");
+        said.put("localId", "pim-1");
+        said.put("email", "pim@example.com");
+        said.put("emailVerified", false);
+        index.add(said);
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .pollIntervalMs(60_000)
+                .sessionIndex(index)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        int before = SignalsReceiverTest.stub.subjectCalls.size();
+        receiver.start();
+        try {
+            String sent = String.valueOf(SignalsReceiverTest.stub.subjectCalls.stream().skip(before)
+                    .filter(call -> "/ssf/subjects:add".equals(call.get("path"))).toList());
+            assertFalse(sent.contains("pim@example.com"), "no email Add Subject for an unverified email: " + sent);
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
+     * A captured session removed past the bound before its owner could be
+     * found: once it can be opened, the owner's other sessions are revoked
+     * under the same cut-off, and a sign-in after it is kept.
+     */
+    @Test
+    void anOwnerFoundAfterTheirSessionWasRemovedLosesTheirOtherSessionsToo() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "cy^S", "cy-1");
+        signInAs(web, "cy^T", "cy-2");
+        signInAs(mid, "dee^S", "dee-1");
+        long bound = System.currentTimeMillis();
+        Thread.sleep(5);
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+        assertTrue(captured.listed());
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null),
+                "pending while the owner is not known");
+        assertNull(web.sessionTokens("cy-1"), "the named session ends");
+        assertNotNull(web.sessionTokens("cy-2"), "its owner is not known yet");
+        assertTrue(captured.ownersUnresolved());
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null),
+                "still pending without the key");
+        signInAs(web, "cy^V", "cy-3");
+        // The key arrives.
+        RelyingParty healed = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        healed.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null);
+        assertNull(web.sessionTokens("cy-2"), "the owner's session under another provider session goes");
+        assertNotNull(web.sessionTokens("cy-3"), "a sign-in after the cut-off is kept");
+        assertFalse(captured.ownersUnresolved(), "settled");
+    }
+
+    /** An email is matched only when verified, in the receiver's own index as in the store's. */
+    @Test
+    void anEmailIsMatchedOnlyWhenVerified() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        RelyingParty.Login unverified = signInAs(rp, "unverified-uma", "uma-1");
+        RelyingParty.Login verified = signInAs(rp, "vera", "vera-1");
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        MemorySessionIndex index = new MemorySessionIndex();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .sessionIndex(index)
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(MemorySessionIndex.trackedFromLogin("uma-1", unverified, null));
+        receiver.track(MemorySessionIndex.trackedFromLogin("vera-1", verified, null));
+        Map<String, Object> said = new java.util.LinkedHashMap<>();
+        said.put("localId", "said-1");
+        said.put("person", "urn:uuid:said");
+        said.put("email", "said@example.com");
         said.put("emailVerified", false);
         receiver.track(said);
-        Map<String, Object> verified = new java.util.LinkedHashMap<>();
-        verified.put("localId", "ola-1");
-        verified.put("email", "ola@example.com");
-        verified.put("emailVerified", true);
-        receiver.track(verified);
+        assertEquals(List.of(), index.byEmail("unverified-uma@example.com"), "an unverified email is not listed");
+        assertEquals(List.of(), index.byEmail("said@example.com"), "nor one the application says is not verified");
+        assertEquals(List.of("vera-1"), index.byEmail("vera@example.com"));
         receiver.start();
         receiver.stop();
-        String sent = String.valueOf(SignalsReceiverTest.stub.subjectCalls.stream().skip(before)
-                .filter(call -> "/ssf/subjects:add".equals(call.get("path"))).toList());
-        assertFalse(sent.contains("ned@example.com"), "no email Add Subject for an unverified email: " + sent);
-        assertTrue(sent.contains("ola@example.com"), "a verified one is sent: " + sent);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "email", "email", "unverified-uma@example.com"), null, SignalsReceiverTest.signing, null, null);
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "email", "email", "vera@example.com"), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of("vera-1"), ended, "only the verified email is matched");
     }
 
     /** A capture whose fill hit a store failure is not complete, and a first failure that hit one is not a read listing. */

@@ -103,6 +103,10 @@ final class RevocationRetries {
             if (now - start >= PER_POLL_MS) break;
             tried++;
             boolean done = now - retry.since() >= keepMs;
+            if (done && retry.captured() != null && retry.captured().ownersUnresolved()) {
+                log.error("ssf-retry-owner-unknown: a revocation of cached sessions reached its retry deadline"
+                        + " before the owner of a removed session could be found, and is dropped");
+            }
             if (!done) {
                 try {
                     done = apply.test(retry);
