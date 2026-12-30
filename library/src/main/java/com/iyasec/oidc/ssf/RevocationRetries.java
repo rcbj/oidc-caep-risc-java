@@ -81,16 +81,20 @@ final class RevocationRetries {
      */
     void apply(long keepMs, Predicate<Retry> apply) {
         List<Retry> pending = new ArrayList<>();
+        int waiting;
         synchronized (retries) {
+            waiting = retries.size();
             for (Retry retry : retries.values()) {
                 if (pending.size() >= PER_POLL) break;
                 pending.add(retry);
             }
         }
         long start = now();
+        int tried = 0;
         for (Retry retry : pending) {
             long now = now();
             if (now - start >= PER_POLL_MS) break;
+            tried++;
             boolean done = now - retry.since() >= keepMs;
             if (!done) {
                 try {
@@ -108,6 +112,10 @@ final class RevocationRetries {
                     if (!done) retries.put(retry.key(), retry);
                 }
             }
+        }
+        if (tried < waiting) {
+            // Once per poll: the rest wait for the next, from where this one stopped.
+            log.info("ssf: " + (waiting - tried) + " revocation(s) kept for retry wait for the next poll; this poll's retry budget ran out");
         }
     }
 

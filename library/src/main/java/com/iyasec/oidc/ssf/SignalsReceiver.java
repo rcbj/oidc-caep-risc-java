@@ -616,17 +616,33 @@ public final class SignalsReceiver {
     public static final int MAX_REDELIVERIES = 5;
     /** How long a SET is left for redelivery, from its first delivery, before it is refused. */
     public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
-    private static final int REDELIVERIES_REMEMBERED = 10_000;
+    /** How many first failures are remembered, and how many evicted jti; package-private so a test can make it small. */
+    int redeliveriesRemembered = 10_000;
+    /** The jti evicted from {@link #redeliveries}: past the bound, never given a fresh window. Bounded the same way. */
+    private final java.util.LinkedHashSet<String> evictedRedeliveries = new java.util.LinkedHashSet<>();
     /** jti to {attempts, first seen}; bounded, oldest first. */
     private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
 
-    /** Counts a failed delivery; at the limit, answers when the SET first failed here, else -1. */
-    private long redeliveryExhaustedSince(String jti) {
+    /**
+     * Counts a failed delivery; at the limit, answers when the SET first
+     * failed here, else -1. A jti whose first failure was evicted from the
+     * bounded map is past the limit at once (its first failure is not known,
+     * so now stands for it): it is never given a fresh window.
+     */
+    long redeliveryExhaustedSince(String jti) {
         long now = retries.now();
         synchronized (redeliveries) {
+            if (evictedRedeliveries.remove(jti)) return now;
             long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
             seen[0]++;
-            while (redeliveries.size() > REDELIVERIES_REMEMBERED) redeliveries.remove(redeliveries.keySet().iterator().next());
+            while (redeliveries.size() > redeliveriesRemembered) {
+                String oldest = redeliveries.keySet().iterator().next();
+                redeliveries.remove(oldest);
+                evictedRedeliveries.add(oldest);
+                while (evictedRedeliveries.size() > redeliveriesRemembered) {
+                    evictedRedeliveries.remove(evictedRedeliveries.iterator().next());
+                }
+            }
             return seen[0] >= MAX_REDELIVERIES || now - seen[1] >= MAX_REDELIVERY_AGE_MS ? seen[1] : -1;
         }
     }

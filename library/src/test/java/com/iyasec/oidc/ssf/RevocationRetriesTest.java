@@ -90,6 +90,42 @@ class RevocationRetriesTest {
     }
 
     @Test
+    void aPollWhoseBudgetRunsOutSaysSoOnce() {
+        List<String> infos = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver.Log counting = new SignalsReceiver.Log() {
+            public void info(String message) {
+                infos.add(message);
+            }
+            public void warn(String message) {}
+            public void error(String message) {}
+        };
+        RevocationRetries retries = new RevocationRetries(1_000, () -> 5L, counting);
+        List<RevocationRetries.Retry> many = new ArrayList<>();
+        for (int i = 0; i < 250; i++) many.add(retry("b-" + i, 5));
+        retries.keep(many);
+        retries.apply(Long.MAX_VALUE, one -> false);
+        assertEquals(1, infos.stream().filter(line -> line.contains("budget ran out")).count());
+        infos.clear();
+        RevocationRetries few = new RevocationRetries(1_000, () -> 5L, counting);
+        few.keep(List.of(retry("only", 5)));
+        few.apply(Long.MAX_VALUE, one -> false);
+        assertEquals(0, infos.stream().filter(line -> line.contains("budget ran out")).count(), "not when every entry was tried");
+    }
+
+    @Test
+    void aJtiEvictedFromTheFirstFailureMapIsPastTheBound() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        SignalsReceiver receiver = SignalsReceiver.builder("https://transmitter.example", (ids, event) -> {})
+                .log(QUIET).clock(clock::get).build();
+        receiver.redeliveriesRemembered = 1;
+        assertEquals(-1, receiver.redeliveryExhaustedSince("A"), "A's first failure");
+        assertEquals(-1, receiver.redeliveryExhaustedSince("B"), "B's first failure evicts A");
+        clock.addAndGet(1_000);
+        assertEquals(clock.get(), receiver.redeliveryExhaustedSince("A"), "A has no fresh window: it is refused now");
+        assertEquals(-1, receiver.redeliveryExhaustedSince("C"), "a new jti still gets its window");
+    }
+
+    @Test
     void onePollStopsAfterTwoSeconds() {
         AtomicLong clock = new AtomicLong(1_000_000);
         RevocationRetries retries = new RevocationRetries(100, clock::get, QUIET);
