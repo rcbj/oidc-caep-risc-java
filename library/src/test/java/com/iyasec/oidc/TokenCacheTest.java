@@ -1085,8 +1085,14 @@ class TokenCacheTest {
                 "the attempt that completes the capture still has an unread session to wait for");
         assertTrue(captured.listed(), "every listing read: complete");
         assertNotNull(web.sessionTokens("bo-2"), "the attempt that completes the capture deletes nothing unread");
-        worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
+        assertThrows(OidcError.class,
+                () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null),
+                "pending while what it held cannot be opened");
         assertNull(web.sessionTokens("bo-2"), "captured at the first attempt that read every listing");
+        assertTrue(captured.ownersUnresolved(), "its bytes are kept");
+        RelyingParty healed = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        healed.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
+        assertFalse(captured.ownersUnresolved(), "settled once it can be opened");
     }
 
     /**
