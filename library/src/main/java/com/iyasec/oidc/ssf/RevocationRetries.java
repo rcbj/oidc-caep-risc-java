@@ -67,18 +67,30 @@ final class RevocationRetries {
         }
     }
 
+    /** At most this many kept revocations are tried in one poll. */
+    static final int PER_POLL = 100;
+    /** And for at most this long, in milliseconds. */
+    static final long PER_POLL_MS = 2_000;
+
     /**
-     * Tries each kept revocation once; {@code apply} answers whether it was
-     * applied. One applied, or older than {@code keepMs}, is dropped.
+     * Tries kept revocations from the front of the list, each at most once,
+     * up to {@link #PER_POLL} of them or {@link #PER_POLL_MS}; {@code apply}
+     * answers whether one was applied. One applied, or older than
+     * {@code keepMs}, is dropped; one not applied goes to the back, so every
+     * entry gets its turn however long the list.
      */
     void apply(long keepMs, Predicate<Retry> apply) {
-        List<Retry> pending;
+        List<Retry> pending = new ArrayList<>();
         synchronized (retries) {
-            if (retries.isEmpty()) return;
-            pending = new ArrayList<>(retries.values());
+            for (Retry retry : retries.values()) {
+                if (pending.size() >= PER_POLL) break;
+                pending.add(retry);
+            }
         }
-        long now = now();
+        long start = now();
         for (Retry retry : pending) {
+            long now = now();
+            if (now - start >= PER_POLL_MS) break;
             boolean done = now - retry.since() >= keepMs;
             if (!done) {
                 try {
@@ -88,9 +100,12 @@ final class RevocationRetries {
                 }
                 if (done) log.info("ssf: a revocation of cached sessions (" + retry.eventType() + ") kept for retry is applied");
             }
-            if (done) {
-                synchronized (retries) {
-                    retries.remove(retry.key(), retry);
+            synchronized (retries) {
+                // Only if it is still the entry that was tried: a newer
+                // keep of the same event and subject replaced it meanwhile.
+                if (retries.get(retry.key()) == retry) {
+                    retries.remove(retry.key());
+                    if (!done) retries.put(retry.key(), retry);
                 }
             }
         }

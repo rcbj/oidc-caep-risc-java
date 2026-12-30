@@ -39,7 +39,7 @@ class RevocationRetriesTest {
             return false;
         });
         assertEquals("p-1", tried.get(0), "p-0, the oldest, was dropped");
-        assertEquals("p-" + SignalsReceiver.MAX_RETRIES, tried.get(tried.size() - 1));
+        assertEquals(RevocationRetries.PER_POLL, tried.size(), "one poll tries at most its budget");
         assertEquals(SignalsReceiver.MAX_RETRIES, retries.size(), "nothing applied, nothing dropped");
     }
 
@@ -63,6 +63,47 @@ class RevocationRetriesTest {
         });
         assertEquals(0, retries.size(), "at the lifetime it is dropped");
         assertEquals(1, attempts.get(), "without being tried again");
+    }
+
+    @Test
+    void onePollTriesAtMostAHundredAndTheRestGetTheirTurnNext() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        RevocationRetries retries = new RevocationRetries(1_000, clock::get, QUIET);
+        List<RevocationRetries.Retry> many = new ArrayList<>();
+        for (int i = 0; i < 150; i++) many.add(retry("r-" + i, clock.get()));
+        retries.keep(many);
+        List<String> first = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> {
+            first.add(String.valueOf(one.subject().get("person")));
+            return false;
+        });
+        assertEquals(RevocationRetries.PER_POLL, first.size());
+        assertEquals("r-0", first.get(0));
+        List<String> second = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> {
+            second.add(String.valueOf(one.subject().get("person")));
+            return false;
+        });
+        assertEquals("r-100", second.get(0), "the ones not tried yet come first");
+        assertTrue(second.contains("r-149"));
+        assertEquals(150, retries.size());
+    }
+
+    @Test
+    void onePollStopsAfterTwoSeconds() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        RevocationRetries retries = new RevocationRetries(100, clock::get, QUIET);
+        List<RevocationRetries.Retry> some = new ArrayList<>();
+        for (int i = 0; i < 10; i++) some.add(retry("slow-" + i, clock.get()));
+        retries.keep(some);
+        AtomicInteger tried = new AtomicInteger();
+        retries.apply(Long.MAX_VALUE, one -> {
+            tried.incrementAndGet();
+            clock.addAndGet(700);
+            return true;
+        });
+        assertEquals(3, tried.get(), "tries at 0, 700 and 1400 ms; none at 2100");
+        assertEquals(7, retries.size());
     }
 
     @Test
