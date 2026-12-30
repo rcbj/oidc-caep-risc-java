@@ -23,9 +23,15 @@ final class RevocationRetries {
      * One revocation: its event type, its subject, when it was first kept,
      * and the SET's {@code iat} in milliseconds (or when it was first kept,
      * when the SET has none). Only sessions created at or before
-     * {@code issuedAtMs} are removed by it.
+     * {@code issuedAtMs} are removed by it, and of the sessions this process
+     * could not open, only those {@code captured} at the SET's first failure.
      */
-    record Retry(String eventType, Map<String, Object> subject, long since, long issuedAtMs) {
+    record Retry(String eventType, Map<String, Object> subject, long since, long issuedAtMs,
+            com.iyasec.oidc.RelyingParty.UnreadableSessions captured) {
+        Retry(String eventType, Map<String, Object> subject, long since, long issuedAtMs) {
+            this(eventType, subject, since, issuedAtMs, null);
+        }
+
         String key() {
             return eventType + "\n" + subject;
         }
@@ -55,7 +61,8 @@ final class RevocationRetries {
                 Retry before = retries.remove(retry.key());
                 Retry kept = before == null ? retry
                         : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
-                                Math.max(before.issuedAtMs(), retry.issuedAtMs()));
+                                Math.max(before.issuedAtMs(), retry.issuedAtMs()),
+                                com.iyasec.oidc.RelyingParty.UnreadableSessions.union(before.captured(), retry.captured()));
                 retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {

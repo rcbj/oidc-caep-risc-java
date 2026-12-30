@@ -480,43 +480,145 @@ public final class RelyingParty {
      * only the sessions created at or before {@code createdAtOrBefore}
      * (epoch milliseconds): what a revocation applied after its event, such
      * as a Shared Signals receiver's retry, uses so that a later sign-in stays.
+     * A session this process cannot open is kept and the call fails, so it
+     * is tried again (docs/token-cache.md).
      *
      * @return how many cached sessions were removed
      */
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore) {
+        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, null, null);
+    }
+
+    /**
+     * The cached sessions a revocation found it could not open, each with
+     * its sign-in marker: captured at a revocation's first failure, so that
+     * once its bound has passed exactly those sign-ins can be removed and a
+     * newer one kept (docs/token-cache.md). At most {@link #MAX} are kept;
+     * one beyond that is not captured, and a retry keeps it until it can be
+     * opened. It prints no slot.
+     */
+    public static final class UnreadableSessions {
+        /** The most entries one capture holds. */
+        public static final int MAX = 1024;
+        private final Map<String, String> markers = new LinkedHashMap<>();
+
+        public UnreadableSessions() {}
+
+        synchronized void put(String slot, String marker) {
+            if (markers.containsKey(slot) || markers.size() < MAX) markers.put(slot, marker);
+        }
+
+        synchronized Map<String, String> snapshot() {
+            return new LinkedHashMap<>(markers);
+        }
+
+        /** How many unopened sessions are captured. */
+        public synchronized int size() {
+            return markers.size();
+        }
+
+        /** The two captures together; the first one's marker wins for a slot in both. */
+        public static UnreadableSessions union(UnreadableSessions a, UnreadableSessions b) {
+            UnreadableSessions out = new UnreadableSessions();
+            if (b != null) b.snapshot().forEach(out::put);
+            if (a != null) a.snapshot().forEach(out::put);
+            return out;
+        }
+
+        @Override
+        public String toString() {
+            return "UnreadableSessions[" + size() + "]";
+        }
+    }
+
+    /**
+     * The revocation underneath the other forms, with the one rule for a
+     * cached session this process cannot open (docs/token-cache.md).
+     *
+     * @param captured null for a revocation inside its bound: a session that
+     *     cannot be opened is kept, recorded in {@code unreadable}, and the
+     *     call fails at the end, so the revocation is tried again. Past the
+     *     bound, the sessions captured at its first failure: only those
+     *     sign-ins (the same marker) are removed among the ones that still
+     *     cannot be opened, and a newer sign-in is kept.
+     * @param unreadable where the sessions that could not be opened are
+     *     recorded, or null
+     * @return how many cached sessions were removed
+     */
+    public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
+            UnreadableSessions captured, UnreadableSessions unreadable) {
         SessionCache cache = sessions;
-        java.util.Set<String> slots = new java.util.LinkedHashSet<>();
+        Map<String, Long> slots = new LinkedHashMap<>();
         // One pass goes on past whatever it cannot read or remove now, and
         // fails once at the end: what could be removed is, and a retry
         // finds the rest still listed.
-        RuntimeException failure = null;
+        RuntimeException[] failure = {null};
         List<String[]> lists = new ArrayList<>();
         if (text(sid)) lists.add(new String[] {SessionCache.NS_SID, sid});
         if (text(subject)) lists.add(new String[] {SessionCache.NS_SUBJECT, subject});
         else if (text(email)) lists.add(new String[] {SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)});
         for (String[] list : lists) {
             try {
-                slots.addAll(cache.indexed(list[0], list[1]));
+                for (SessionCache.Listed one : cache.indexedListed(list[0], list[1])) {
+                    slots.merge(one.slot(), one.listedAt(), Long::min);
+                }
             } catch (RuntimeException err) {
                 Caught.warn(err);
-                if (failure == null) failure = err;
+                if (failure[0] == null) failure[0] = err;
             }
         }
+        // Past the bound, the sign-ins captured at the first failure are
+        // tried even when the list that named them cannot be read now.
+        Map<String, String> seen = captured == null ? null : captured.snapshot();
+        if (seen != null) for (String slot : seen.keySet()) slots.putIfAbsent(slot, Long.MIN_VALUE);
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, unreadable, failure);
+        if (failure[0] != null) {
+            throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
+                    failure[0]);
+        }
+        return removed;
+    }
+
+    /**
+     * One cached session by its id, under the same rule as
+     * {@link #revokeCachedSessions(String, String, String, long, UnreadableSessions, UnreadableSessions)}:
+     * what a Shared Signals receiver uses for the sessions its own index
+     * matched.
+     *
+     * @return whether it was removed
+     */
+    public boolean revokeCachedSession(String sessionId, long createdAtOrBefore, UnreadableSessions captured,
+            UnreadableSessions unreadable) {
+        if (!text(sessionId)) return false;
+        SessionCache cache = sessions;
+        RuntimeException[] failure = {null};
+        Map<String, Long> slots = new LinkedHashMap<>();
+        slots.put(cache.sessionSlot(sessionId), Long.MIN_VALUE);
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, captured == null ? null : captured.snapshot(), unreadable,
+                failure);
+        if (failure[0] != null) throw new OidcError("session", "the cached session could not be removed now; try again", failure[0]);
+        return removed > 0;
+    }
+
+    private static int revokeSlots(SessionCache cache, Map<String, Long> slots, long createdAtOrBefore, Map<String, String> captured,
+            UnreadableSessions unreadable, RuntimeException[] failure) {
         int removed = 0;
+        Map<String, String> found = new LinkedHashMap<>();
         // Each goes out of every list it is in (its sid and email lists as
         // well as the one it was found through), so dead slots do not pile up.
-        for (String slot : slots) {
+        for (Map.Entry<String, Long> slot : slots.entrySet()) {
             try {
-                if (cache.removeAndUnlist(slot, createdAtOrBefore)) removed++;
+                SessionCache.Revoked done = cache.revokeSlot(slot.getKey(), createdAtOrBefore, captured, found, slot.getValue());
+                if (done == SessionCache.Revoked.REMOVED) removed++;
+                if (done == SessionCache.Revoked.UNREADABLE && failure[0] == null) {
+                    failure[0] = new OidcError("session", "a cached session cannot be opened by this process yet");
+                }
             } catch (RuntimeException err) {
                 Caught.warn(err);
-                if (failure == null) failure = err;
+                if (failure[0] == null) failure[0] = err;
             }
         }
-        if (failure != null) {
-            throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
-                    failure);
-        }
+        if (unreadable != null) found.forEach(unreadable::put);
         return removed;
     }
 
@@ -532,15 +634,30 @@ public final class RelyingParty {
      * @return how many cached sessions were removed
      */
     public int revokeCachedSessionsOfOwners(String sid, long createdAtOrBefore) {
+        return revokeCachedSessionsOfOwners(sid, List.of(), createdAtOrBefore, null, null);
+    }
+
+    /**
+     * As {@link #revokeCachedSessionsOfOwners(String, long)}, under the rule
+     * of {@link #revokeCachedSessions(String, String, String, long, UnreadableSessions, UnreadableSessions)}.
+     * An owner whose session cannot be opened here is not known yet: the
+     * call fails, so the revocation is tried again and finds it then.
+     *
+     * @param knownOwners people the caller already knows the provider
+     *     session belongs to (a receiver's own index), or empty
+     */
+    public int revokeCachedSessionsOfOwners(String sid, java.util.Collection<String> knownOwners, long createdAtOrBefore,
+            UnreadableSessions captured, UnreadableSessions unreadable) {
         if (!text(sid)) return 0;
         SessionCache cache = sessions;
         RuntimeException failure = null;
         java.util.Set<String> owners = new java.util.LinkedHashSet<>();
+        if (knownOwners != null) for (String owner : knownOwners) if (text(owner)) owners.add(owner);
         try {
             for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
                 try {
-                    SessionCache.Entry entry = cache.readSlot(slot);
-                    if (entry != null && text(entry.tokens().subject())) owners.add(entry.tokens().subject());
+                    String owner = cache.subjectOf(slot);
+                    if (text(owner)) owners.add(owner);
                 } catch (RuntimeException err) {
                     Caught.warn(err);
                     if (failure == null) failure = err;
@@ -552,13 +669,13 @@ public final class RelyingParty {
         }
         int removed = 0;
         // The provider session's own list goes with the first pass, so a
-        // session whose owner could not be read is removed all the same.
+        // session whose owner is not known is still covered by the rule.
         List<String> passes = new ArrayList<>(owners);
         if (passes.isEmpty()) passes.add(null);
         boolean first = true;
         for (String owner : passes) {
             try {
-                removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore);
+                removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore, captured, unreadable);
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (failure == null) failure = err;

@@ -26,6 +26,14 @@ import javax.crypto.spec.GCMParameterSpec;
  * store's namespace, the slot and the kid, as a four-byte big-endian length
  * and the UTF-8 bytes. An envelope copied into another slot or store does
  * not open.
+ *
+ * <p>A session's envelope also carries {@code "g"}, its sign-in marker: a
+ * random value set when the session is signed in and kept unchanged when it
+ * is touched, refreshed or sealed again, so a process that cannot open the
+ * entry can still tell one sign-in from the next. It is in the clear and is
+ * a fifth part of the additional authenticated data, so it cannot be
+ * changed, added or removed without the envelope failing to open. An
+ * envelope written without one has none.
  */
 public final class CacheSeal {
     /** The format label in the additional authenticated data. */
@@ -86,17 +94,30 @@ public final class CacheSeal {
      * @return the envelope's JSON
      */
     public static String seal(CacheKeyProvider provider, String namespace, String slot, byte[] plaintext) {
+        return seal(provider, namespace, slot, plaintext, null);
+    }
+
+    /**
+     * As {@link #seal(CacheKeyProvider, String, String, byte[])}, with a
+     * sign-in marker carried in the clear and bound into the additional
+     * authenticated data.
+     *
+     * @param marker the sign-in marker, or null for none
+     * @return the envelope's JSON
+     */
+    public static String seal(CacheKeyProvider provider, String namespace, String slot, byte[] plaintext, String marker) {
         CacheKeyProvider.CacheKey key = provider.current();
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(nonce);
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key.key(), new GCMParameterSpec(TAG_BITS, nonce));
-            cipher.updateAAD(aad(namespace, slot, key.kid()));
+            cipher.updateAAD(aad(namespace, slot, key.kid(), marker));
             byte[] ct = cipher.doFinal(plaintext);
             Map<String, Object> envelope = new LinkedHashMap<>();
             envelope.put("v", 1);
             envelope.put("kid", key.kid());
+            if (marker != null) envelope.put("g", marker);
             envelope.put("nonce", Codec.b64UrlEncode(nonce));
             envelope.put("ct", Codec.b64UrlEncode(ct));
             return Jsons.write(envelope);
@@ -128,6 +149,9 @@ public final class CacheSeal {
                     || !(parsed.get("ct") instanceof String ct)) {
                 return null;
             }
+            Object g = parsed.get("g");
+            if (g != null && !(g instanceof String)) return null;
+            String marker = (String) g;
             SecretKey key;
             try {
                 key = provider.byId(kid);
@@ -140,7 +164,7 @@ public final class CacheSeal {
             if (iv.length != NONCE_BYTES) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
-            cipher.updateAAD(aad(namespace, slot, kid));
+            cipher.updateAAD(aad(namespace, slot, kid, marker));
             return cipher.doFinal(Codec.b64UrlDecode(ct, "ct"));
         } catch (KeyUnavailable unavailable) {
             throw unavailable;
@@ -153,6 +177,27 @@ public final class CacheSeal {
 
     static byte[] aad(String namespace, String slot, String kid) {
         return framed(LABEL, namespace, slot, kid);
+    }
+
+    static byte[] aad(String namespace, String slot, String kid, String marker) {
+        return marker == null ? aad(namespace, slot, kid) : framed(LABEL, namespace, slot, kid, marker);
+    }
+
+    /**
+     * The sign-in marker an envelope carries, read without a key; null when
+     * it carries none or is not an envelope. It is trustworthy only once the
+     * envelope opens, and is used without opening only to compare one
+     * unopened entry with another.
+     */
+    static String marker(String envelope) {
+        if (envelope == null || !envelope.startsWith("{")) return null;
+        try {
+            Map<String, Object> parsed = Jsons.map(Jsons.read(envelope));
+            return parsed != null && parsed.get("g") instanceof String g ? g : null;
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return null;
+        }
     }
 
     private static byte[] framed(String... parts) {

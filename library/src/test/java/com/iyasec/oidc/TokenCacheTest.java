@@ -447,6 +447,27 @@ class TokenCacheTest {
         assertThrows(OidcError.class, () -> CacheKeyProvider.of(Map.of("k", new byte[16]), "k", new byte[32]));
     }
 
+    /** A sign-in marker is in the clear and bound into the AAD: it cannot be changed, stripped or added. */
+    @Test
+    void theSignInMarkerCannotBeChangedStrippedOrAdded() {
+        CacheKeyProvider keys = sharedKeys("kid-1", (byte) 1, (byte) 2);
+        byte[] plain = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
+        String marked = CacheSeal.seal(keys, "ns", "slot", plain, "m-1");
+        Map<String, Object> parsed = Jsons.map(Jsons.read(marked));
+        assertEquals(List.of("v", "kid", "g", "nonce", "ct"), new ArrayList<>(parsed.keySet()));
+        assertEquals("m-1", CacheSeal.marker(marked));
+        assertNotNull(CacheSeal.open(keys, "ns", "slot", marked));
+        Map<String, Object> changed = new LinkedHashMap<>(parsed);
+        changed.put("g", "m-2");
+        assertNull(CacheSeal.open(keys, "ns", "slot", Jsons.write(changed)), "changed");
+        Map<String, Object> stripped = new LinkedHashMap<>(parsed);
+        stripped.remove("g");
+        assertNull(CacheSeal.open(keys, "ns", "slot", Jsons.write(stripped)), "stripped");
+        Map<String, Object> added = new LinkedHashMap<>(Jsons.map(Jsons.read(CacheSeal.seal(keys, "ns", "slot", plain))));
+        added.put("g", "m-1");
+        assertNull(CacheSeal.open(keys, "ns", "slot", Jsons.write(added)), "added");
+    }
+
     static byte[] filled(byte value) {
         byte[] out = new byte[32];
         java.util.Arrays.fill(out, value);
@@ -929,6 +950,111 @@ class TokenCacheTest {
         assertNull(rp.sessionTokens("quin-2"));
         assertTrue(SignalsReceiverTest.stub.acked.contains(jti), "and acknowledged");
         assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti));
+    }
+
+    /**
+     * The one rule for a session this process cannot open: inside the bound
+     * it is kept and the revocation fails; past it, only the sign-in
+     * captured at the first failure goes (a touch keeps its marker), and a
+     * newer sign-in in the same place is kept.
+     */
+    @Test
+    void anUnopenableSessionIsKeptInsideTheBoundAndOnlyTheCapturedSignInGoesAfterIt() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        AtomicLong webClock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated).cacheClock(webClock::get);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        // kim-1 is sealed under v2, which the worker lacks; kim-2's sign-in
+        // seals kim's lists under v1 again, so the worker can read them.
+        signInAs(web, "kim~1", "kim-1");
+        signInAs(mid, "kim~2", "kim-2");
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        OidcError refused = assertThrows(OidcError.class,
+                () -> worker.revokeCachedSessions("kim", null, null, Long.MAX_VALUE, null, captured));
+        assertEquals("session", refused.code);
+        assertNull(web.sessionTokens("kim-2"), "what can be opened goes");
+        assertNotNull(web.sessionTokens("kim-1"), "inside the bound, what cannot be opened is kept");
+        assertEquals(1, captured.size(), "and captured");
+        // A touch seals it again with a fresh nonce; its marker stays.
+        webClock.addAndGet(SessionCache.TOUCH_MS + 1_000);
+        assertNotNull(web.sessionTokens("kim-1"));
+        assertEquals(1, worker.revokeCachedSessions("kim", null, null, Long.MAX_VALUE, captured, null),
+                "past the bound, the captured sign-in goes");
+        assertNull(web.sessionTokens("kim-1"));
+
+        // The same again, and then kim signs in anew in the same place.
+        signInAs(web, "lou~1", "lou-1");
+        signInAs(mid, "lou~2", "lou-2");
+        RelyingParty.UnreadableSessions first = new RelyingParty.UnreadableSessions();
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessions("lou", null, null, Long.MAX_VALUE, null, first));
+        long bound = System.currentTimeMillis() - 1;
+        signInAs(web, "lou~1", "lou-1");
+        signInAs(mid, "lou~3", "lou-3");
+        assertEquals(0, worker.revokeCachedSessions("lou", null, null, bound, first, null),
+                "a newer sign-in is kept, and so is one after the bound");
+        assertNotNull(web.sessionTokens("lou-1"));
+        assertNotNull(web.sessionTokens("lou-3"));
+    }
+
+    /** A revocation applied after its bound leaves an owner's sign-in after the bound. */
+    @Test
+    void anOwnersSignInAfterTheBoundSurvivesALateRevocation() throws Exception {
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).cacheClock(clock::get);
+        signInAs(rp, "lena~1", "lena-1");
+        signInAs(rp, "lena~2", "lena-2");
+        long bound = clock.get();
+        clock.addAndGet(120_000);
+        signInAs(rp, "lena~3", "lena-3");
+        assertEquals(2, rp.revokeCachedSessionsOfOwners("sid-lena~1", List.of(), bound, new RelyingParty.UnreadableSessions(), null));
+        assertNull(rp.sessionTokens("lena-1"));
+        assertNull(rp.sessionTokens("lena-2"));
+        assertNotNull(rp.sessionTokens("lena-3"), "signed in after the bound");
+    }
+
+    /** An owner whose session cannot be read yet is found again on redelivery. */
+    @Test
+    void aFailingProviderLeavesTheSetForRedeliveryAndTheOwnerIsFoundOnceTheKeyIsBack() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        Switchable keys = new Switchable(behind, rotated);
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        signInAs(web, "xena~1", "xena-1");
+        signInAs(web, "xena~2", "xena-2");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "complex", "session", Map.of("format", "opaque", "id", "sid-xena~1")), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertFalse(SignalsReceiverTest.stub.acked.contains(jti), "not acknowledged while the owner cannot be read");
+        assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti), "nor refused");
+        assertNotNull(web.sessionTokens("xena-1"));
+        assertNotNull(web.sessionTokens("xena-2"));
+        keys.switched = true;
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti), "applied on redelivery");
+        assertNull(web.sessionTokens("xena-1"));
+        assertNull(web.sessionTokens("xena-2"), "the owner was found once the key was back");
     }
 
     /** The sessions an event ends leave the receiver's index even when onEndSessions throws, so a redelivery tells it nothing again. */

@@ -42,9 +42,10 @@ final class SessionCache {
 
     /**
      * One read: the slot, what the store held, the tokens in it, and the
-     * provider session and email it is indexed under (null when unsealed).
+     * provider session and email it is indexed under (null when unsealed),
+     * and its sign-in marker (null when unsealed or written without one).
      */
-    record Entry(String slot, SessionTokens stored, SessionTokens tokens, String sid, String email) {
+    record Entry(String slot, SessionTokens stored, SessionTokens tokens, String sid, String email, String marker) {
         @Override
         public String toString() {
             return "Entry[slot=" + slot + "]";
@@ -108,14 +109,16 @@ final class SessionCache {
             if (store.compareAndSet(slot, stored, null)) unlist(slot, tokens, extra);
             return null;
         }
+        String marker = stored.isSealed() ? CacheSeal.marker(stored.accessToken()) : null;
         boolean unstamped = tokens.createdAt() == 0 || tokens.lastUsedAt() == 0;
         if (unstamped || tokens.lastUsedAt() + TOUCH_MS <= now) {
             SessionTokens touched = tokens.withTimes(tokens.createdAt() == 0 ? -now : tokens.createdAt(), now);
-            SessionTokens next = encode(slot, touched, sid, email);
+            // A touch is not a sign-in: the marker carries over.
+            SessionTokens next = encode(slot, touched, sid, email, marker);
             // A lost race is someone else's newer write: keep what was read.
-            if (store.compareAndSet(slot, stored, next)) return new Entry(slot, next, touched, sid, email);
+            if (store.compareAndSet(slot, stored, next)) return new Entry(slot, next, touched, sid, email, marker);
         }
-        return new Entry(slot, stored, tokens, sid, email);
+        return new Entry(slot, stored, tokens, sid, email, marker);
     }
 
     boolean expired(SessionTokens tokens, long now) {
@@ -139,7 +142,10 @@ final class SessionCache {
         String slot = slot(NS_SESSION, sessionId);
         long now = now();
         long created = signedInNow ? now : tokens.createdAt() != 0 ? tokens.createdAt() : -now;
-        store.put(slot, encode(slot, tokens.withTimes(created, now), sid, email));
+        // Every write here is a sign-in (or a session handed over), so it
+        // gets a sign-in marker of its own.
+        String marker = keys == null ? null : Codec.randomToken();
+        store.put(slot, encode(slot, tokens.withTimes(created, now), sid, email, marker));
         return slot;
     }
 
@@ -149,7 +155,7 @@ final class SessionCache {
         // A refresh is not a sign-in: the creation time (or that it is not
         // known) carries over, so a late revocation still reaches it.
         long created = read.tokens().createdAt() == 0 ? -now : read.tokens().createdAt();
-        SessionTokens sealed = encode(read.slot(), next.withTimes(created, now), read.sid(), read.email());
+        SessionTokens sealed = encode(read.slot(), next.withTimes(created, now), read.sid(), read.email(), read.marker());
         return store.compareAndSet(read.slot(), read.stored(), sealed);
     }
 
@@ -199,6 +205,98 @@ final class SessionCache {
         return false;
     }
 
+    /** What a revocation did with one slot. */
+    enum Revoked {
+        /** Removed. */
+        REMOVED,
+        /** Nothing there. */
+        ABSENT,
+        /** Kept: signed in after the bound, or a newer sign-in than the one captured. */
+        KEPT,
+        /** Kept because this process cannot open it, and the revocation is not complete. */
+        UNREADABLE
+    }
+
+    /**
+     * What identifies an unopened entry from one sign-in to the next: its
+     * sign-in marker, or for an envelope written without one, a hash of the
+     * envelope itself. Null when the slot is empty or the entry not sealed.
+     */
+    static String markerOf(SessionTokens stored) {
+        if (stored == null || !stored.isSealed()) return null;
+        String g = CacheSeal.marker(stored.accessToken());
+        if (g != null) return "g:" + g;
+        return "e:" + Codec.b64UrlEncode(Codec.sha256(stored.accessToken().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /**
+     * One slot of a revocation (docs/token-cache.md, the one rule for
+     * entries a process cannot open). A session it can open is removed
+     * when it was signed in at or before {@code createdAtOrBefore}, or when
+     * its sign-in time is not known. One it cannot open:
+     * <ul>
+     * <li>within the bound ({@code captured} null) is KEPT, its marker is
+     * put in {@code unreadable}, and the answer is {@link Revoked#UNREADABLE},
+     * so the revocation fails and is delivered again;
+     * <li>past the bound is removed only when {@code captured} holds this
+     * slot with the same marker (the sign-in seen at the first failure),
+     * by compare-and-set; a different marker is a newer sign-in and is
+     * kept; a slot not captured at all is kept and is
+     * {@link Revoked#UNREADABLE} unless it was listed after the bound.
+     * </ul>
+     *
+     * @param listedAt when the slot was listed under the name followed, or
+     *     {@link Long#MIN_VALUE} when not known
+     */
+    Revoked revokeSlot(String slot, long createdAtOrBefore, Map<String, String> captured, Map<String, String> unreadable,
+            long listedAt) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            SessionTokens stored = store.get(slot);
+            if (stored == null) return Revoked.ABSENT;
+            Map<String, Object> extra = new LinkedHashMap<>();
+            SessionTokens tokens;
+            try {
+                tokens = decode(slot, stored, extra);
+            } catch (CacheSeal.KeyUnavailable unavailable) {
+                Caught.warn(unavailable);
+                String marker = markerOf(stored);
+                if (captured == null) {
+                    if (unreadable != null && marker != null) unreadable.put(slot, marker);
+                    return Revoked.UNREADABLE;
+                }
+                String seen = captured.get(slot);
+                if (seen != null && seen.equals(marker)) {
+                    // The sign-in captured at the first failure: its lists
+                    // keep the dead slot until it is pruned.
+                    if (store.compareAndSet(slot, stored, null)) return Revoked.REMOVED;
+                    continue;
+                }
+                if (seen != null) return Revoked.KEPT;
+                return listedAt != Long.MIN_VALUE && listedAt > createdAtOrBefore ? Revoked.KEPT : Revoked.UNREADABLE;
+            }
+            if (tokens != null && tokens.createdAt() > 0 && tokens.createdAt() > createdAtOrBefore) return Revoked.KEPT;
+            if (store.compareAndSet(slot, stored, null)) {
+                unlist(slot, tokens, extra);
+                return Revoked.REMOVED;
+            }
+        }
+        return Revoked.KEPT;
+    }
+
+    /**
+     * The subject of the session in a slot, read without touching it; null
+     * when there is none or it is not sound.
+     *
+     * @throws CacheSeal.KeyUnavailable when it is sealed under a key this provider cannot give
+     */
+    String subjectOf(String slot) {
+        SessionTokens stored = store.get(slot);
+        if (stored == null) return null;
+        SessionTokens tokens = decode(slot, stored, new LinkedHashMap<>());
+        if (tokens == null || expired(tokens, now())) return null;
+        return tokens.subject();
+    }
+
     /** Takes a removed session out of the index entries for its subject, sid and email. */
     private void unlist(String slot, SessionTokens tokens, Map<String, Object> extra) {
         if (tokens == null) return;
@@ -234,7 +332,7 @@ final class SessionCache {
     private static final java.security.SecureRandom REVISIONS = new java.security.SecureRandom();
 
     /** One listed session: its slot and when it was listed. */
-    private record Listed(String slot, long listedAt) {}
+    record Listed(String slot, long listedAt) {}
 
     /**
      * Adds a session slot to the index entry for {@code value}. It is called
@@ -330,6 +428,18 @@ final class SessionCache {
         return out;
     }
 
+    /**
+     * As {@link #indexed(String, String)}, with when each slot was listed.
+     *
+     * @throws CacheSeal.KeyUnavailable when the entry is sealed under a key this provider cannot give
+     */
+    List<Listed> indexedListed(String namespace, String value) {
+        if (value == null || value.isEmpty()) return List.of();
+        String slot = slot(namespace, value);
+        SessionTokens stored = store.get(slot);
+        return stored == null ? List.of() : indexEntries(namespace, slot, stored);
+    }
+
     private List<Listed> indexEntries(String namespace, String slot, SessionTokens stored) {
         Map<String, Object> body = null;
         if (keys != null) {
@@ -395,7 +505,7 @@ final class SessionCache {
                 number(body.get("created")), number(body.get("lastUsed")));
     }
 
-    private SessionTokens encode(String slot, SessionTokens tokens, String sid, String email) {
+    private SessionTokens encode(String slot, SessionTokens tokens, String sid, String email, String marker) {
         if (keys == null) return tokens;
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("sub", tokens.subject());
@@ -411,7 +521,7 @@ final class SessionCache {
         if (email != null) body.put("email", email);
         byte[] plain = Jsons.write(body).getBytes(StandardCharsets.UTF_8);
         try {
-            return SessionTokens.sealed(CacheSeal.seal(keys, NS_SESSION, slot, plain));
+            return SessionTokens.sealed(CacheSeal.seal(keys, NS_SESSION, slot, plain, marker));
         } finally {
             Arrays.fill(plain, (byte) 0);
         }

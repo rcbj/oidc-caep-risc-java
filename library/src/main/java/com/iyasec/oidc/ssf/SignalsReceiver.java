@@ -408,7 +408,8 @@ public final class SignalsReceiver {
                 forgetRedelivery(jti);
             } catch (Redeliver later) {
                 Caught.warn(later);
-                long firstFailed = redeliveryExhaustedSince(jti, later.iatMs);
+                List<RevocationRetries.Retry> atFirst = new ArrayList<>();
+                long firstFailed = redeliveryExhaustedSince(jti, later.iatMs, later.unapplied, atFirst);
                 if (firstFailed >= 0) {
                     // Bounded: MAX_REDELIVERY_AGE_MS after its first failure
                     // here (or once its iat is that old), the SET is refused,
@@ -425,9 +426,18 @@ public final class SignalsReceiver {
                     // clock far ahead cannot widen it past the arrival.
                     long arrivalBound = boundAt(firstFailed);
                     List<RevocationRetries.Retry> kept = new ArrayList<>();
+                    // The sessions this process could not open are the ones
+                    // captured at the SET's first failure (none when that
+                    // failure was forgotten): only those sign-ins go.
                     for (RevocationRetries.Retry retry : later.unapplied) {
+                        com.iyasec.oidc.RelyingParty.UnreadableSessions captured = new com.iyasec.oidc.RelyingParty.UnreadableSessions();
+                        for (RevocationRetries.Retry first : atFirst) {
+                            if (first.key().equals(retry.key()) && first.captured() != null) {
+                                captured = com.iyasec.oidc.RelyingParty.UnreadableSessions.union(captured, first.captured());
+                            }
+                        }
                         kept.add(new RevocationRetries.Retry(retry.eventType(), retry.subject(), retry.since(),
-                                Math.min(retry.issuedAtMs(), arrivalBound)));
+                                Math.min(retry.issuedAtMs(), arrivalBound), captured));
                     }
                     retries.keep(kept);
                     Map<String, Object> problem = new LinkedHashMap<>();
@@ -542,11 +552,13 @@ public final class SignalsReceiver {
             }
             if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
                 try {
-                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions, true, Long.MAX_VALUE));
+                com.iyasec.oidc.RelyingParty.UnreadableSessions unreadable = new com.iyasec.oidc.RelyingParty.UnreadableSessions();
+                try {
+                    event.put("cacheRemoved", revokeCached(eventType, subject, sessions, true, Long.MAX_VALUE, null, unreadable));
                 } catch (Redeliver later) {
                     // The handlers still run now; the redelivery runs them
                     // again (delivery is at least once).
-                    unapplied.add(new RevocationRetries.Retry(eventType, subject, retries.now(), issuedAtMs));
+                    unapplied.add(new RevocationRetries.Retry(eventType, subject, retries.now(), issuedAtMs, unreadable));
                     unappliedCause = later.getCause();
                     event.put("cacheRemoved", 0);
                 }
@@ -579,7 +591,8 @@ public final class SignalsReceiver {
      * event) every session of the person. The local sessions this
      * process's index matched go too. Returns how many entries went.
      */
-    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds, boolean loud, long createdAtOrBefore) {
+    private int revokeCached(String eventType, Map<String, Object> subject, List<String> localIds, boolean loud, long createdAtOrBefore,
+            com.iyasec.oidc.RelyingParty.UnreadableSessions captured, com.iyasec.oidc.RelyingParty.UnreadableSessions unreadable) {
         String sid = subject.get("idpSession") instanceof String text ? text : null;
         String person = subject.get("person") instanceof String text ? text : null;
         String email = subject.get("email") instanceof String text ? text : null;
@@ -592,7 +605,7 @@ public final class SignalsReceiver {
         RuntimeException localFailure = null;
         for (String localId : localIds) {
             try {
-                relyingParty.removeSession(localId);
+                relyingParty.revokeCachedSession(localId, createdAtOrBefore, captured, unreadable);
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (localFailure == null) localFailure = err;
@@ -601,13 +614,15 @@ public final class SignalsReceiver {
         try {
             int removed;
             if (sid != null && Events.EVENT.get("sessionRevoked").equals(eventType)) {
-                removed = relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore);
+                removed = relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore, captured, unreadable);
             } else if (sid != null && person == null && email == null) {
                 // An account-wide event naming only a provider session ends
-                // every session of the people it belongs to.
-                removed = relyingParty.revokeCachedSessionsOfOwners(sid, createdAtOrBefore);
+                // every session of the people it belongs to: those this
+                // process's own index knows, and those the store names.
+                removed = relyingParty.revokeCachedSessionsOfOwners(sid, index.ownersOfIdpSession(sid), createdAtOrBefore,
+                        captured, unreadable);
             } else {
-                removed = relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore);
+                removed = relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore, captured, unreadable);
             }
             if (localFailure != null) throw localFailure;
             return removed;
@@ -629,6 +644,8 @@ public final class SignalsReceiver {
     private final java.util.LinkedHashSet<String> evictedRedeliveries = new java.util.LinkedHashSet<>();
     /** jti to {attempts, first seen}; bounded, oldest first. */
     private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
+    /** jti to what its first failure could not apply, with the sessions it could not open then; bounded with {@link #redeliveries}. */
+    private final java.util.HashMap<String, List<RevocationRetries.Retry>> firstUnapplied = new java.util.HashMap<>();
 
     /**
      * Counts a failed delivery; at the limit, answers when the SET first
@@ -637,14 +654,28 @@ public final class SignalsReceiver {
      * so now stands for it): it is never given a fresh window.
      */
     long redeliveryExhaustedSince(String jti, long iatMs) {
+        return redeliveryExhaustedSince(jti, iatMs, List.of(), new ArrayList<>());
+    }
+
+    /**
+     * As {@link #redeliveryExhaustedSince(String, long)}, remembering what
+     * the first failure could not apply and handing it back in
+     * {@code atFirst} (empty when that failure was forgotten).
+     */
+    long redeliveryExhaustedSince(String jti, long iatMs, List<RevocationRetries.Retry> unapplied,
+            List<RevocationRetries.Retry> atFirst) {
         long now = retries.now();
         synchronized (redeliveries) {
             if (evictedRedeliveries.remove(jti)) return now;
+            if (!redeliveries.containsKey(jti)) firstUnapplied.put(jti, List.copyOf(unapplied));
             long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
             seen[0]++;
+            List<RevocationRetries.Retry> first = firstUnapplied.get(jti);
+            if (first != null) atFirst.addAll(first);
             while (redeliveries.size() > redeliveriesRemembered) {
                 String oldest = redeliveries.keySet().iterator().next();
                 redeliveries.remove(oldest);
+                firstUnapplied.remove(oldest);
                 evictedRedeliveries.add(oldest);
                 while (evictedRedeliveries.size() > redeliveriesRemembered) {
                     evictedRedeliveries.remove(evictedRedeliveries.iterator().next());
@@ -661,6 +692,7 @@ public final class SignalsReceiver {
     private void forgetRedelivery(String jti) {
         synchronized (redeliveries) {
             redeliveries.remove(jti);
+            firstUnapplied.remove(jti);
         }
     }
 
@@ -709,7 +741,10 @@ public final class SignalsReceiver {
         long keep = relyingParty.cacheAbsoluteLifetimeSec() > 0 ? relyingParty.cacheAbsoluteLifetimeSec() * 1000 : RETRY_FALLBACK_MS;
         retries.apply(keep, retry -> {
             try {
-                revokeCached(retry.eventType(), retry.subject(), List.of(), false, retry.issuedAtMs());
+                // Past the bound: of the sessions this process cannot open,
+                // only those captured at the first failure go.
+                revokeCached(retry.eventType(), retry.subject(), List.of(), false, retry.issuedAtMs(),
+                        retry.captured() == null ? new com.iyasec.oidc.RelyingParty.UnreadableSessions() : retry.captured(), null);
                 return true;
             } catch (Redeliver later) {
                 Caught.warn(later);
