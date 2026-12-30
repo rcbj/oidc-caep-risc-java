@@ -63,11 +63,6 @@ final class RevocationRetries {
                         : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
                                 Math.max(before.issuedAtMs(), retry.issuedAtMs()),
                                 com.iyasec.oidc.RelyingParty.UnreadableSessions.union(before.captured(), retry.captured()));
-                if (before != null) {
-                    // Their kept bytes are the union's now.
-                    com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(before.captured(), null);
-                    com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(retry.captured(), null);
-                }
                 retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {

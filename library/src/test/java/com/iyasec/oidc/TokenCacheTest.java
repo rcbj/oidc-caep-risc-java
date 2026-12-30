@@ -1238,6 +1238,81 @@ class TokenCacheTest {
         captured.discard();
     }
 
+    /** The kept bytes cover every pass: a known owner's captured session goes too, once the reserve has room. */
+    @Test
+    void twoOwnersWithAFullReserveKeepTheBytesOfEverySessionRemovedLater() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "hal^S", "hal-1");
+        signInAs(web, "hal^T", "hal-2");
+        signInAs(web, "ivy^U", "ivy-2");
+        signInAs(mid, "ivy^S", "ivy-1");
+        long bound = System.currentTimeMillis();
+        Thread.sleep(5);
+        long before = RelyingParty.UnreadableSessions.keptBytes();
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("ivy"), bound, captured, null));
+        assertTrue(captured.listed());
+        assertEquals(2, captured.size(), "hal-1 from the provider session's listing, ivy-2 from ivy's list");
+        long filler = RelyingParty.UnreadableSessions.KEPT_BYTES_MAX - RelyingParty.UnreadableSessions.keptBytes();
+        assertTrue(RelyingParty.UnreadableSessions.reserve(filler));
+        try {
+            assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("ivy"), bound, captured, null));
+            assertNotNull(web.sessionTokens("hal-1"));
+            assertNotNull(web.sessionTokens("ivy-2"));
+        } finally {
+            RelyingParty.UnreadableSessions.release(filler);
+        }
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("ivy"), bound, captured, null));
+        assertNull(web.sessionTokens("hal-1"));
+        assertNull(web.sessionTokens("ivy-2"), "removed by the owner's own pass");
+        assertTrue(RelyingParty.UnreadableSessions.keptBytes() > before, "and both are kept");
+        RelyingParty healed = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        healed.revokeCachedSessionsOfOwners("sid-S", List.of("ivy"), bound, captured, null);
+        assertNull(web.sessionTokens("hal-2"), "hal's session under another provider session goes once the key arrives");
+        assertFalse(captured.ownersUnresolved());
+        assertEquals(before, RelyingParty.UnreadableSessions.keptBytes(), "settled, every kept byte given back");
+    }
+
+    /** A provider session's listing that cannot be read does not lose the bytes of a captured session removed meanwhile. */
+    @Test
+    void aSidListingThatCannotBeReadStillKeepsTheRemovedSessionsBytes() throws Exception {
+        FailingStore store = new FailingStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "jo^S", "jo-1");
+        signInAs(web, "jo^T", "jo-2");
+        signInAs(mid, "kai^S", "kai-1");
+        long bound = System.currentTimeMillis();
+        Thread.sleep(5);
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+        assertTrue(captured.listed());
+        store.failGetFor = worker.sessionCache().slot(SessionCache.NS_SID, "sid-S");
+        try {
+            assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+        } finally {
+            store.failGetFor = null;
+        }
+        assertNull(web.sessionTokens("jo-1"), "the captured session goes though the listing could not be read");
+        assertTrue(captured.ownersUnresolved(), "and its bytes are kept");
+        RelyingParty healed = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        healed.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null);
+        assertNull(web.sessionTokens("jo-2"), "jo's other session goes once the key arrives");
+        assertFalse(captured.ownersUnresolved());
+    }
+
     private void ownerFoundLater(SessionStore store, FailingStore failing) throws Exception {
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
         CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
