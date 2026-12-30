@@ -50,6 +50,60 @@ class RevocationRetriesTest {
         assertEquals(before, com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "its kept bytes are given back");
     }
 
+    /** The same event and subject kept twice, each with kept bytes: the union holds both, and they are given back once. */
+    @Test
+    void keepingTheSameKeyTwiceCountsTheKeptBytesOnce() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        RevocationRetries retries = new RevocationRetries(10, clock::get, QUIET);
+        long start = com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes();
+        Map<String, Object> subject = Map.of("idpSession", "sid-X");
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", subject, clock.get(), clock.get(),
+                com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-x1"))));
+        long one = com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes();
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", subject, clock.get(), clock.get(),
+                com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-x2"))));
+        assertEquals(1, retries.size());
+        assertEquals(start + 2 * (one - start), com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "each kept once");
+        List<Integer> held = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one2 -> {
+            held.add(com.iyasec.oidc.CaptureFixtures.unresolvedCount(one2.captured()));
+            return false;
+        });
+        assertEquals(List.of(2), held, "the union holds both");
+        clock.addAndGet(60_000);
+        retries.apply(60_000, ignored -> false);
+        assertEquals(0, retries.size());
+        assertEquals(start, com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "given back once");
+    }
+
+    /** An entry replaced while apply's predicate runs: what that try kept goes to the replacement, and nothing is counted twice. */
+    @Test
+    void anEntryReplacedWhileItIsAppliedHandsItsKeptBytesOn() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        RevocationRetries retries = new RevocationRetries(10, clock::get, QUIET);
+        long start = com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes();
+        Map<String, Object> subject = Map.of("idpSession", "sid-W");
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", subject, clock.get(), clock.get(),
+                com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-w1"))));
+        retries.apply(Long.MAX_VALUE, tried -> {
+            // A later delivery of the same event replaces the entry now.
+            retries.keep(List.of(new RevocationRetries.Retry("credential-change", subject, clock.get(), clock.get(),
+                    com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-w2"))));
+            return false;
+        });
+        assertEquals(1, retries.size());
+        List<Integer> held = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, tried -> {
+            held.add(com.iyasec.oidc.CaptureFixtures.unresolvedCount(tried.captured()));
+            return false;
+        });
+        assertEquals(List.of(2), held, "the replacement holds both");
+        clock.addAndGet(60_000);
+        retries.apply(60_000, ignored -> false);
+        assertEquals(0, retries.size());
+        assertEquals(start, com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "every kept byte given back");
+    }
+
     /** One pushed out of a full list with an owner not found says so. */
     @Test
     void aRetryPushedOutWithAnOwnerNotFoundSaysSo() {
