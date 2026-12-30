@@ -510,6 +510,11 @@ public final class RelyingParty {
             listed = listed == null ? read : listed && read;
         }
 
+        /** The listing it was missing has now been read and taken into it. */
+        synchronized void markListed() {
+            listed = Boolean.TRUE;
+        }
+
         /**
          * Whether it was taken from listings that could all be read: then a
          * session it does not hold was signed in after it. When not, a
@@ -607,7 +612,7 @@ public final class RelyingParty {
                     if (failure[0] == null) failure[0] = err;
                 }
             }
-            captured.noteListing(true);
+            captured.markListed();
         }
         // Past the bound, the sign-ins captured at the first failure are
         // tried even when the list that named them cannot be read now.
