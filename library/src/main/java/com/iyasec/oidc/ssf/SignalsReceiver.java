@@ -551,7 +551,6 @@ public final class SignalsReceiver {
                 }
             }
             if (relyingParty != null && Events.CACHE_REVOKING_EVENTS.contains(eventType)) {
-                try {
                 com.iyasec.oidc.RelyingParty.UnreadableSessions unreadable = new com.iyasec.oidc.RelyingParty.UnreadableSessions();
                 try {
                     event.put("cacheRemoved", revokeCached(eventType, subject, sessions, true, Long.MAX_VALUE, null, unreadable));
