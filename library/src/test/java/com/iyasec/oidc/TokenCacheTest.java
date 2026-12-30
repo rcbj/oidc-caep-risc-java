@@ -1075,7 +1075,9 @@ class TokenCacheTest {
         assertNotNull(web.sessionTokens("bo-2"), "not deleted unread");
         // bo's next sign-in here seals the list under v1 again.
         signInAs(mid, "bo^V", "bo-3");
-        worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
+        assertThrows(OidcError.class,
+                () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null),
+                "the attempt that completes the capture still has an unread session to wait for");
         assertTrue(captured.listed(), "every listing read: complete");
         assertNotNull(web.sessionTokens("bo-2"), "the attempt that completes the capture deletes nothing unread");
         worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
