@@ -486,13 +486,37 @@ public final class RelyingParty {
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore) {
         SessionCache cache = sessions;
         java.util.Set<String> slots = new java.util.LinkedHashSet<>();
-        if (text(sid)) slots.addAll(cache.indexed(SessionCache.NS_SID, sid));
-        if (text(subject)) slots.addAll(cache.indexed(SessionCache.NS_SUBJECT, subject));
-        else if (text(email)) slots.addAll(cache.indexed(SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)));
+        // One pass goes on past whatever it cannot read or remove now, and
+        // fails once at the end: what could be removed is, and a retry
+        // finds the rest still listed.
+        RuntimeException failure = null;
+        List<String[]> lists = new ArrayList<>();
+        if (text(sid)) lists.add(new String[] {SessionCache.NS_SID, sid});
+        if (text(subject)) lists.add(new String[] {SessionCache.NS_SUBJECT, subject});
+        else if (text(email)) lists.add(new String[] {SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)});
+        for (String[] list : lists) {
+            try {
+                slots.addAll(cache.indexed(list[0], list[1]));
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (failure == null) failure = err;
+            }
+        }
         int removed = 0;
         // Each goes out of every list it is in (its sid and email lists as
         // well as the one it was found through), so dead slots do not pile up.
-        for (String slot : slots) if (cache.removeAndUnlist(slot, createdAtOrBefore)) removed++;
+        for (String slot : slots) {
+            try {
+                if (cache.removeAndUnlist(slot, createdAtOrBefore)) removed++;
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (failure == null) failure = err;
+            }
+        }
+        if (failure != null) {
+            throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
+                    failure);
+        }
         return removed;
     }
 

@@ -311,7 +311,8 @@ public final class SignalsReceiver {
                 forgetRedelivery(jti);
             } catch (Redeliver later) {
                 Caught.warn(later);
-                if (redeliveryExhausted(jti)) {
+                long firstFailed = redeliveryExhaustedSince(jti);
+                if (firstFailed >= 0) {
                     // Bounded: at the MAX_REDELIVERIES-th delivery, or after
                     // MAX_REDELIVERY_AGE_MS, the SET is refused, so it stops
                     // coming back. Its revocation is not lost: it is kept
@@ -322,7 +323,16 @@ public final class SignalsReceiver {
                     log.error("ssf-redelivery-limit: SET " + jti + " (" + String.join(", ", types)
                             + ") could not be applied in " + MAX_REDELIVERIES + " deliveries and is refused; its revocation"
                             + " is kept and retried at every poll: " + (cause == null ? "unknown" : cause.getClass().getName()));
-                    retries.keep(later.unapplied);
+                    // The bound is the earlier of the SET's iat and when it
+                    // first failed here (each plus the skew): a provider
+                    // clock far ahead cannot widen it past the arrival.
+                    long arrivalBound = boundAt(firstFailed);
+                    List<RevocationRetries.Retry> kept = new ArrayList<>();
+                    for (RevocationRetries.Retry retry : later.unapplied) {
+                        kept.add(new RevocationRetries.Retry(retry.eventType(), retry.subject(), retry.since(),
+                                Math.min(retry.issuedAtMs(), arrivalBound)));
+                    }
+                    retries.keep(kept);
                     Map<String, Object> problem = new LinkedHashMap<>();
                     problem.put("err", "invalid_request");
                     problem.put("description", "the receiver could not apply this event");
@@ -454,13 +464,29 @@ public final class SignalsReceiver {
         String person = subject.get("person") instanceof String text ? text : null;
         String email = subject.get("email") instanceof String text ? text : null;
         // The sessions this process's own index matched go first, whatever
-        // happens to the store's index below.
-        for (String localId : localIds) relyingParty.removeSession(localId);
-        try {
-            if (sid != null && (Events.EVENT.get("sessionRevoked").equals(eventType) || (person == null && email == null))) {
-                return relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore);
+        // happens to the store's index below. One that cannot be removed
+        // now does not stop the others or the store's pass; the SET is left
+        // for redelivery once, at the end. onEndSessions was told about all
+        // of them before any was removed (handle()), so a redelivery that no
+        // longer finds the ones already removed loses nothing.
+        RuntimeException localFailure = null;
+        for (String localId : localIds) {
+            try {
+                relyingParty.removeSession(localId);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (localFailure == null) localFailure = err;
             }
-            return relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore);
+        }
+        try {
+            int removed;
+            if (sid != null && (Events.EVENT.get("sessionRevoked").equals(eventType) || (person == null && email == null))) {
+                removed = relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore);
+            } else {
+                removed = relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore);
+            }
+            if (localFailure != null) throw localFailure;
+            return removed;
         } catch (RuntimeException err) {
             // The store's index could not be read here (a key this process
             // does not hold yet, a provider that failed): the SET is left
@@ -479,13 +505,14 @@ public final class SignalsReceiver {
     /** jti to {attempts, first seen}; bounded, oldest first. */
     private final LinkedHashMap<String, long[]> redeliveries = new LinkedHashMap<>();
 
-    private boolean redeliveryExhausted(String jti) {
+    /** Counts a failed delivery; at the limit, answers when the SET first failed here, else -1. */
+    private long redeliveryExhaustedSince(String jti) {
         long now = retries.now();
         synchronized (redeliveries) {
             long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
             seen[0]++;
             while (redeliveries.size() > REDELIVERIES_REMEMBERED) redeliveries.remove(redeliveries.keySet().iterator().next());
-            return seen[0] >= MAX_REDELIVERIES || now - seen[1] >= MAX_REDELIVERY_AGE_MS;
+            return seen[0] >= MAX_REDELIVERIES || now - seen[1] >= MAX_REDELIVERY_AGE_MS ? seen[1] : -1;
         }
     }
 
@@ -512,7 +539,17 @@ public final class SignalsReceiver {
             long base = iat instanceof Number seconds
                     ? Math.addExact(Math.multiplyExact(Math.max(0, seconds.longValue()), 1000L), 999L)
                     : retries.now();
-            return Math.addExact(base, revocationSkewMs);
+            return boundAt(base);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** A time plus the allowed skew, clamped. */
+    private long boundAt(long millis) {
+        try {
+            return Math.addExact(millis, revocationSkewMs);
         } catch (ArithmeticException overflow) {
             Caught.warn(overflow);
             return Long.MAX_VALUE;

@@ -596,8 +596,11 @@ class TokenCacheTest {
         }
 
         public void remove(String slot) {
+            if (slot.equals(failRemoveFor)) throw new IllegalStateException("the store is down");
             map.remove(slot);
         }
+
+        volatile String failRemoveFor;
     }
 
     /** A sign-in that fails to write takes back only what it listed: the session it would have replaced stays listed. */
@@ -823,6 +826,103 @@ class TokenCacheTest {
         assertTrue(rp.sessionTokens("refreshed-1").createdAt() <= eventAt, "and kept its sign-in time");
         assertEquals(1, rp.revokeCachedSessions("refreshed-user", null, null, eventAt));
         assertNull(rp.sessionTokens("refreshed-1"));
+    }
+
+    /** One session that cannot be removed now does not keep a revocation from the person's other session. */
+    @Test
+    void aRevocationGoesOnPastASessionItCannotRemoveAndFailsOnce() throws Exception {
+        FailingStore store = new FailingStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 61, (byte) 62));
+        signInAs(rp, "pair-user", "pair-1");
+        signInAs(rp, "pair-user", "pair-2");
+        store.failRemoveFor = rp.sessionCache().sessionSlot("pair-1");
+        OidcError refused = assertThrows(OidcError.class, () -> rp.revokeCachedSessions("pair-user", null, null));
+        assertEquals("session", refused.code);
+        assertNull(rp.sessionTokens("pair-2"), "the other session went in the same pass");
+        assertNotNull(rp.sessionTokens("pair-1"));
+        store.failRemoveFor = null;
+        assertEquals(1, rp.revokeCachedSessions("pair-user", null, null), "and the one left is still listed for the retry");
+        assertNull(rp.sessionTokens("pair-1"));
+    }
+
+    /** A SET ending two sessions, one of which cannot be removed now: onEndSessions hears of each once, and the redelivery finishes. */
+    @Test
+    void aSetEndingTwoSessionsReportsEachOnceWhenOneRemovalFails() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        FailingStore store = new FailingStore();
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, sharedKeys("k", (byte) 63, (byte) 64));
+        signInAs(rp, "urn:uuid:pia", "pia-1");
+        signInAs(rp, "urn:uuid:pia", "pia-2");
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(rp)
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("pia-1", "pia", "IDP-P1"));
+        receiver.track(SignalsReceiverTest.session("pia-2", "pia", "IDP-P2"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        store.failRemoveFor = rp.sessionCache().sessionSlot("pia-1");
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "urn:uuid:pia"), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        assertNull(rp.sessionTokens("pia-2"), "the session that could be removed was");
+        assertNotNull(rp.sessionTokens("pia-1"));
+        assertFalse(SignalsReceiverTest.stub.acked.contains(jti), "left for redelivery");
+        store.failRemoveFor = null;
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertNull(rp.sessionTokens("pia-1"), "the redelivery removed the rest");
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti));
+        assertEquals(2, ended.size(), "each session reported once: " + ended);
+        assertEquals(java.util.Set.of("pia-1", "pia-2"), java.util.Set.copyOf(ended));
+    }
+
+    /** A provider clock far ahead cannot widen a late revocation past when the SET first failed here. */
+    @Test
+    void aLateRevocationIsBoundedByTheFirstFailureNotAnIatInTheFuture() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        Switchable keys = new Switchable(behind, rotated);
+        AtomicLong webClock = new AtomicLong(System.currentTimeMillis());
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated).cacheClock(webClock::get);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, keys);
+        signInAs(web, "ivy", "ivy-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(worker)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        long dayAhead = System.currentTimeMillis() / 1000 + 86_400;
+        SignalsReceiverTest.deliverAt(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "ivy"), null, SignalsReceiverTest.signing, null, null, dayAhead);
+        for (int i = 0; i < SignalsReceiver.MAX_REDELIVERIES + 1; i++) receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending());
+        webClock.addAndGet(3_600_000);
+        signInAs(web, "ivy", "ivy-2");
+        keys.switched = true;
+        receiver.pollOnce();
+        assertEquals(0, receiver.retriesPending());
+        assertNull(web.sessionTokens("ivy-1"));
+        assertNotNull(web.sessionTokens("ivy-2"), "signed in an hour after the SET arrived, before its iat");
     }
 
     /** A SET that keeps failing is refused after a bounded number of deliveries, and a stuck batch never polls at once. */
