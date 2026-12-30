@@ -480,6 +480,107 @@ class SignalsReceiverTest {
         }
     }
 
+    /** Replaces the receiver's thread maker (a package-private seam of SignalsReceiver). */
+    private static void threads(SignalsReceiver receiver, java.util.function.BiFunction<Runnable, String, Thread> maker) throws Exception {
+        java.lang.reflect.Field field = SignalsReceiver.class.getDeclaredField("threads");
+        field.setAccessible(true);
+        field.set(receiver, maker);
+    }
+
+    @Test
+    void aMaxEventsBelowOneIsRefused() {
+        for (int max : new int[] {0, -1, Integer.MIN_VALUE}) {
+            OidcError err = assertThrows(OidcError.class,
+                    () -> SignalsReceiver.builder(stub.base, (ids, event) -> {}).maxEvents(max));
+            assertEquals("config", err.code);
+            assertEquals("maxEvents is " + max + "; it must be at least 1", err.getMessage());
+        }
+        SignalsReceiver.builder(stub.base, (ids, event) -> {}).maxEvents(1);
+    }
+
+    @Test
+    void aPollThreadThatCannotBeCreatedForAVirtualMachineErrorStopsTheReceiver() throws Exception {
+        FaultyPolls transport = new FaultyPolls();
+        RelyingParty party = withPep();
+        SignalsReceiver receiver = SignalsReceiver.builder(stub.base, (ids, event) -> {})
+                .relyingParty(party).transport(transport).pollIntervalMs(60_000).log(quiet()).build();
+        OutOfMemoryError injected = new OutOfMemoryError("unable to create native thread: injected");
+        try {
+            receiver.start();
+            waitFor(() -> transport.answered.get() >= 1, "the loop's first poll");
+            assertTrue(receiver.isRunning());
+            threads(receiver, (body, name) -> {
+                if ("ssf-poll-once".equals(name)) throw injected;
+                return new Thread(body, name);
+            });
+            Throwable got = assertThrows(OutOfMemoryError.class, receiver::pollOnce);
+            assertStopped(receiver, party, injected, got);
+            // No poll is left in flight: the next one runs and answers.
+            threads(receiver, Thread::new);
+            assertFalse(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(20), receiver::pollOnce));
+        } finally {
+            receiver.stop();
+            party.pep().close();
+        }
+    }
+
+    @Test
+    void aPollThreadThatCannotBeCreatedFailsItsCallerAndLeavesNoPollInFlight() throws Exception {
+        FaultyPolls transport = new FaultyPolls();
+        SignalsReceiver receiver = SignalsReceiver.builder(stub.base, (ids, event) -> {})
+                .transport(transport).pollIntervalMs(60_000).log(quiet()).build();
+        IllegalStateException injected = new IllegalStateException("injected");
+        try {
+            receiver.start();
+            waitFor(() -> transport.answered.get() >= 1, "the loop's first poll");
+            threads(receiver, (body, name) -> {
+                if ("ssf-poll-once".equals(name)) throw injected;
+                return new Thread(body, name);
+            });
+            assertSame(injected, assertThrows(IllegalStateException.class, receiver::pollOnce));
+            assertTrue(receiver.isRunning(), "an ordinary failure does not stop the receiver");
+            threads(receiver, Thread::new);
+            assertFalse(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(20), receiver::pollOnce));
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    @Test
+    void anInterruptedLoopStopsAndReportsTheStreamDown() throws Exception {
+        FaultyPolls transport = new FaultyPolls();
+        RelyingParty party = withPep();
+        SignalsReceiver receiver = SignalsReceiver.builder(stub.base, (ids, event) -> {})
+                .relyingParty(party).transport(transport).pollIntervalMs(60_000).log(quiet()).build();
+        List<Thread> loops = new CopyOnWriteArrayList<>();
+        List<Boolean> interruptedAfter = new CopyOnWriteArrayList<>();
+        threads(receiver, (body, name) -> {
+            if (!"ssf-poll".equals(name)) return new Thread(body, name);
+            Thread loop = new Thread(() -> {
+                body.run();
+                interruptedAfter.add(Thread.currentThread().isInterrupted());
+            }, name);
+            loops.add(loop);
+            return loop;
+        });
+        try {
+            receiver.start();
+            waitFor(() -> transport.answered.get() >= 1, "the loop's first poll");
+            Thread loop = loops.get(0);
+            waitFor(() -> loop.getState() == Thread.State.TIMED_WAITING, "the loop's pause");
+            assertTrue(receiver.isRunning());
+            loop.interrupt();
+            loop.join(10_000);
+            assertFalse(loop.isAlive(), "the poll loop is still running");
+            assertEquals(List.of(true), interruptedAfter, "the interrupt was not kept");
+            assertFalse(receiver.isRunning(), "the receiver still runs");
+            assertEquals(EventStream.DOWN, streamOf(party), "the stream is not reported down");
+        } finally {
+            receiver.stop();
+            party.pep().close();
+        }
+    }
+
     /** Asserts a stopped receiver: not running, the stream down, the original error rethrown. */
     private static void assertStopped(SignalsReceiver receiver, RelyingParty party, Throwable injected, Throwable got) {
         assertSame(injected, got, "the original error is rethrown");

@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -88,7 +89,7 @@ public final class SignalsReceiver {
         this.endOn = List.copyOf(builder.endOn == null ? Events.DEFAULT_ENDING_EVENTS : builder.endOn);
         this.description = builder.description;
         this.pollIntervalMs = checkedInterval(builder.pollIntervalMs);
-        this.maxEvents = builder.maxEvents;
+        this.maxEvents = checkedMaxEvents(builder.maxEvents);
         this.log = builder.log == null ? new PrintLog() : builder.log;
         this.onError = builder.onError;
         this.addSubjects = builder.addSubjects && !subjectsConfiguredOff(builder.relyingParty);
@@ -183,9 +184,18 @@ public final class SignalsReceiver {
         for (Map<String, Object> session : index.live()) subjectAdded(session);
         List<?> delivered = stream.get("events_delivered") instanceof List<?> items ? items : List.of();
         log.info("ssf: polling stream " + stream.get("stream_id") + " at " + delivery.get("endpoint_url") + ", delivering " + delivered.size() + " event type(s)");
-        loopThread = new Thread(this::loop, "ssf-poll");
-        loopThread.setDaemon(true);
-        loopThread.start();
+        try {
+            loopThread = threads.apply(this::loop, "ssf-poll");
+            loopThread.setDaemon(true);
+            loopThread.start();
+        } catch (Throwable err) {
+            // No loop runs: the receiver is not running.
+            running = false;
+            reportPep(EventStream.DOWN);
+            loopThread = null;
+            Caught.error(err);
+            throw err;
+        }
     }
 
     public void stop() {
@@ -222,6 +232,17 @@ public final class SignalsReceiver {
     /** The shortest pause after a failed poll, in milliseconds. */
     static final long MIN_ERROR_BACKOFF_MS = 1000;
 
+    private static int checkedMaxEvents(int maxEvents) {
+        if (maxEvents < 1) throw new OidcError("config", "maxEvents is " + maxEvents + "; it must be at least 1");
+        return maxEvents;
+    }
+
+    /**
+     * Makes the receiver's threads: the loop ({@code ssf-poll}) and each poll ({@code ssf-poll-once}).
+     * Package-private so a test can make thread creation fail.
+     */
+    BiFunction<Runnable, String, Thread> threads = Thread::new;
+
     private static long checkedInterval(long pollIntervalMs) {
         if (pollIntervalMs < MIN_POLL_INTERVAL_MS) {
             throw new OidcError("config", "pollIntervalMs is " + pollIntervalMs + "; it must be at least " + MIN_POLL_INTERVAL_MS);
@@ -236,7 +257,7 @@ public final class SignalsReceiver {
                 inflight = new Inflight();
                 Inflight mine = inflight;
                 try {
-                    Thread worker = new Thread(() -> {
+                    Thread worker = threads.apply(() -> {
                         try {
                             boolean more = pollNow();
                             mine.done.complete(more);
@@ -261,10 +282,20 @@ public final class SignalsReceiver {
                     }, "ssf-poll-once");
                     worker.setDaemon(true);
                     worker.start();
+                } catch (VirtualMachineError err) {
+                    // No worker runs this poll, and the receiver stops: running false, the
+                    // stream down, then the error to anyone who joined, and no poll in flight.
+                    running = false;
+                    reportPep(EventStream.DOWN);
+                    mine.done.completeExceptionally(err);
+                    inflight = null;
+                    Caught.error(err);
+                    throw err;
                 } catch (Throwable err) {
                     // No worker runs this poll: nobody may wait on it.
                     mine.done.completeExceptionally(err);
                     inflight = null;
+                    reportPep(EventStream.DOWN);
                     Caught.error(err);
                     throw err;
                 }
@@ -283,7 +314,7 @@ public final class SignalsReceiver {
     }
 
     private void loop() {
-        while (running) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             long delay = pollIntervalMs;
             try {
                 if (pollOnce()) delay = 0;
@@ -315,6 +346,11 @@ public final class SignalsReceiver {
                 Caught.warn(err);
                 log.warn("ssf: the poll pause failed: " + err);
             }
+        }
+        // Left on an interrupt that arrived while a poll ran: the receiver stops the same way.
+        if (running) {
+            running = false;
+            reportPep(EventStream.DOWN);
         }
     }
 
@@ -918,7 +954,14 @@ public final class SignalsReceiver {
          * @throws OidcError ({@code config}) for a smaller value
          */
         public Builder pollIntervalMs(long pollIntervalMs) { this.pollIntervalMs = checkedInterval(pollIntervalMs); return this; }
-        public Builder maxEvents(int maxEvents) { this.maxEvents = maxEvents; return this; }
+        /**
+         * The most SETs one poll asks for.
+         *
+         * @param maxEvents at least 1
+         * @return this builder
+         * @throws OidcError ({@code config}) for a smaller value
+         */
+        public Builder maxEvents(int maxEvents) { this.maxEvents = checkedMaxEvents(maxEvents); return this; }
         public Builder log(Log log) { this.log = log; return this; }
 
         /**
