@@ -600,8 +600,12 @@ public final class SignalsReceiver {
         }
         try {
             int removed;
-            if (sid != null && (Events.EVENT.get("sessionRevoked").equals(eventType) || (person == null && email == null))) {
+            if (sid != null && Events.EVENT.get("sessionRevoked").equals(eventType)) {
                 removed = relyingParty.revokeCachedSessions(null, sid, null, createdAtOrBefore);
+            } else if (sid != null && person == null && email == null) {
+                // An account-wide event naming only a provider session ends
+                // every session of the people it belongs to.
+                removed = relyingParty.revokeCachedSessionsOfOwners(sid, createdAtOrBefore);
             } else {
                 removed = relyingParty.revokeCachedSessions(person, null, email, createdAtOrBefore);
             }
@@ -742,7 +746,9 @@ public final class SignalsReceiver {
      * is narrowed to the provider session its subject names; an
      * account-wide event ends every session of the person (by person, then
      * email), even when its subject also names a provider session. A
-     * subject that names only a provider session is matched by it.
+     * subject that names only a provider session ends every session of the
+     * people that session's sign-ins belong to, and only that session's
+     * sign-ins when none is known.
      */
     private List<String> sessionsFor(String eventType, Map<String, Object> subject) {
         if (Events.EVENT.get("verification").equals(eventType) || Events.EVENT.get("streamUpdated").equals(eventType)) return List.of();
@@ -750,7 +756,11 @@ public final class SignalsReceiver {
         if (idp != null && Events.EVENT.get("sessionRevoked").equals(eventType)) return index.byIdpSession(idp);
         if (subject.get("person") instanceof String person) return index.byPerson(person);
         if (subject.get("email") instanceof String email) return index.byEmail(email);
-        if (idp != null) return index.byIdpSession(idp);
+        if (idp != null) {
+            java.util.Set<String> found = new java.util.LinkedHashSet<>(index.byIdpSession(idp));
+            for (String owner : index.ownersOfIdpSession(idp)) found.addAll(index.byPerson(owner));
+            return new ArrayList<>(found);
+        }
         return List.of();
     }
 

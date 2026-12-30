@@ -3,6 +3,7 @@
 package com.iyasec.oidc;
 
 import com.iyasec.oidc.ssf.Events;
+import com.iyasec.oidc.ssf.MemorySessionIndex;
 import com.iyasec.oidc.ssf.SignalsReceiver;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -928,6 +929,118 @@ class TokenCacheTest {
         assertNull(rp.sessionTokens("quin-2"));
         assertTrue(SignalsReceiverTest.stub.acked.contains(jti), "and acknowledged");
         assertFalse(SignalsReceiverTest.stub.errs.containsKey(jti));
+    }
+
+    /** The sessions an event ends leave the receiver's index even when onEndSessions throws, so a redelivery tells it nothing again. */
+    @Test
+    void aThrowingOnEndSessionsStillTakesTheSessionsOutOfTheIndex() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        MemorySessionIndex index = new MemorySessionIndex();
+        List<List<String>> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {
+                    told.add(List.copyOf(ids));
+                    throw new IllegalStateException("the application's callback failed");
+                })
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .sessionIndex(index)
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("wren-1", "wren", "IDP-W1"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "iss_sub", "iss", issuer, "sub", "urn:uuid:wren"), null, SignalsReceiverTest.signing, null, null);
+        Object set;
+        synchronized (SignalsReceiverTest.stub.queue) {
+            set = SignalsReceiverTest.stub.queue.get(jti);
+        }
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("wren-1")), told);
+        assertFalse(index.contains("wren-1"), "out of the index although the callback threw");
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.put(jti, (String) set);
+        }
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(1, told.size(), "a redelivery finds no session to tell about");
+    }
+
+    /** An account-wide event whose subject names only a provider session ends every session of the people it belongs to. */
+    @Test
+    void anAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(SignalsReceiverTest.session("ula-1", "ula", "IDP-U1"));
+        receiver.track(SignalsReceiverTest.session("ula-2", "ula", "IDP-U2"));
+        receiver.track(SignalsReceiverTest.session("vic-1", "vic", "IDP-V1"));
+        Map<String, Object> ownerless = new java.util.LinkedHashMap<>();
+        ownerless.put("localId", "anon-1");
+        ownerless.put("idpSession", "IDP-N1");
+        receiver.track(ownerless);
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "complex", "session", Map.of("format", "opaque", "id", "IDP-U1")), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(java.util.Set.of("ula-1", "ula-2"), java.util.Set.copyOf(ended), "every session of the owner, no one else's");
+        ended.clear();
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "complex", "session", Map.of("format", "opaque", "id", "IDP-N1")), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of("anon-1"), ended, "with no owner known, that session's sign-ins only");
+    }
+
+    /** The same through the store: the owner's cached sessions in other provider sessions go too. */
+    @Test
+    void anAccountWideEventNamingOnlyAProviderSessionRemovesTheOwnersCachedSessions() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        signInAs(rp, "yara~1", "yara-1");
+        signInAs(rp, "yara~2", "yara-2");
+        signInAs(rp, "zeke", "zeke-1");
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> {})
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .relyingParty(rp)
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        String jti = SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "complex", "session", Map.of("format", "opaque", "id", "sid-yara~1")), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(SignalsReceiverTest.stub.acked.contains(jti));
+        assertNull(rp.sessionTokens("yara-1"));
+        assertNull(rp.sessionTokens("yara-2"), "the owner's session in another provider session goes too");
+        assertNotNull(rp.sessionTokens("zeke-1"), "nobody else's");
+        assertEquals(0, rp.revokeCachedSessionsOfOwners("sid-nobody", Long.MAX_VALUE), "an unknown provider session removes nothing");
     }
 
     /** An account-wide event ends every session of the person, even when its subject also names one provider session. */

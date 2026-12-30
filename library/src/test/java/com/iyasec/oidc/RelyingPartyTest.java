@@ -972,10 +972,13 @@ class RelyingPartyTest {
                 }
                 Map<String, String> row = new LinkedHashMap<>();
                 // login_hint names the person, so several users can sign in at once.
-                String who = params.getOrDefault("login_hint", "");
+                // A login_hint "name~n" signs the same person in under a
+                // provider session of its own ("sid-name~n").
+                String hint = params.getOrDefault("login_hint", "");
+                String who = hint.contains("~") ? hint.substring(0, hint.indexOf('~')) : hint;
                 row.put("sub", who.isEmpty() ? "user-1" : who);
                 row.put("email", (who.isEmpty() ? "user-1" : who) + "@example.com");
-                row.put("sid", who.isEmpty() ? "sid-1" : "sid-" + who);
+                row.put("sid", hint.isEmpty() ? "sid-1" : "sid-" + hint);
                 row.put("nonce", params.getOrDefault("nonce", ""));
                 row.put("redirect", redirect);
                 row.put("challenge", challenge);

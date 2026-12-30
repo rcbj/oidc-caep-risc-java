@@ -86,6 +86,16 @@ public final class MemorySessionIndex {
         return find(session -> idpSession.equals(session.get("idpSession")));
     }
 
+    /** The people whose followed sign-ins are in one provider session. */
+    public synchronized List<String> ownersOfIdpSession(String idpSession) {
+        java.util.Set<String> owners = new java.util.LinkedHashSet<>();
+        for (String localId : find(session -> idpSession.equals(session.get("idpSession")))) {
+            Map<String, Object> session = sessions.get(localId);
+            if (session != null && session.get("person") instanceof String person && !person.isEmpty()) owners.add(person);
+        }
+        return new ArrayList<>(owners);
+    }
+
     public static Map<String, Object> trackedFromLogin(String localId, RelyingParty.Login login, Date expiresAt) {
         Map<String, Object> session = new LinkedHashMap<>();
         session.put("localId", localId);

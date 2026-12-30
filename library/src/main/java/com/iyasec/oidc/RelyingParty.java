@@ -520,6 +520,58 @@ public final class RelyingParty {
         return removed;
     }
 
+    /**
+     * Removes every cached session of the people the cached sessions of one
+     * provider session belong to, and that provider session's sessions:
+     * what a Shared Signals receiver calls for an account-wide event whose
+     * subject names only a provider session. With no owner found, only
+     * that provider session's sessions go. Like
+     * {@link #revokeCachedSessions(String, String, String, long)}, it goes on
+     * past what it cannot read or remove now and fails once at the end.
+     *
+     * @return how many cached sessions were removed
+     */
+    public int revokeCachedSessionsOfOwners(String sid, long createdAtOrBefore) {
+        if (!text(sid)) return 0;
+        SessionCache cache = sessions;
+        RuntimeException failure = null;
+        java.util.Set<String> owners = new java.util.LinkedHashSet<>();
+        try {
+            for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
+                try {
+                    SessionCache.Entry entry = cache.readSlot(slot);
+                    if (entry != null && text(entry.tokens().subject())) owners.add(entry.tokens().subject());
+                } catch (RuntimeException err) {
+                    Caught.warn(err);
+                    if (failure == null) failure = err;
+                }
+            }
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            if (failure == null) failure = err;
+        }
+        int removed = 0;
+        // The provider session's own list goes with the first pass, so a
+        // session whose owner could not be read is removed all the same.
+        List<String> passes = new ArrayList<>(owners);
+        if (passes.isEmpty()) passes.add(null);
+        boolean first = true;
+        for (String owner : passes) {
+            try {
+                removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (failure == null) failure = err;
+            }
+            first = false;
+        }
+        if (failure != null) {
+            throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
+                    failure);
+        }
+        return removed;
+    }
+
     public Map<String, String> tls() {
         return tlsOf(config);
     }
