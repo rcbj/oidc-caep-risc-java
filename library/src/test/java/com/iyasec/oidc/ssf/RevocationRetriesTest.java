@@ -25,6 +25,53 @@ class RevocationRetriesTest {
         return new RevocationRetries.Retry("credential-change", Map.of("person", who), since, since);
     }
 
+    /** A retry whose removed session's owner was never found gives up at its deadline with one fixed line, and gives its kept bytes back. */
+    @Test
+    void aRetryWithAnOwnerNotFoundGivesUpAtItsDeadlineWithOneLine() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        List<String> errors = new ArrayList<>();
+        SignalsReceiver.Log log = new SignalsReceiver.Log() {
+            public void info(String message) {}
+            public void warn(String message) {}
+            public void error(String message) {
+                errors.add(message);
+            }
+        };
+        RevocationRetries retries = new RevocationRetries(10, clock::get, log);
+        long before = com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes();
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", Map.of("idpSession", "sid-Z"), clock.get(), clock.get(),
+                com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-z"))));
+        assertTrue(com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes() > before);
+        clock.addAndGet(60_000);
+        retries.apply(60_000, one -> false);
+        assertEquals(0, retries.size());
+        assertEquals(List.of("ssf-retry-owner-unknown: a revocation of cached sessions reached its retry deadline"
+                + " before the owner of a removed session could be found, and is dropped"), errors);
+        assertEquals(before, com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "its kept bytes are given back");
+    }
+
+    /** One pushed out of a full list with an owner not found says so. */
+    @Test
+    void aRetryPushedOutWithAnOwnerNotFoundSaysSo() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        List<String> errors = new ArrayList<>();
+        SignalsReceiver.Log log = new SignalsReceiver.Log() {
+            public void info(String message) {}
+            public void warn(String message) {}
+            public void error(String message) {
+                errors.add(message);
+            }
+        };
+        RevocationRetries retries = new RevocationRetries(1, clock::get, log);
+        long before = com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes();
+        retries.keep(List.of(new RevocationRetries.Retry("credential-change", Map.of("idpSession", "sid-Y"), clock.get(), clock.get(),
+                com.iyasec.oidc.CaptureFixtures.withUnresolvedOwner("slot-y"))));
+        retries.keep(List.of(retry("next", clock.get())));
+        assertEquals(1, errors.size());
+        assertTrue(errors.get(0).contains("before the owner of a removed session could be found"), errors.get(0));
+        assertEquals(before, com.iyasec.oidc.RelyingParty.UnreadableSessions.keptBytes(), "its kept bytes are given back");
+    }
+
     @Test
     void theListIsBoundedAndTheOldestGoesFirst() {
         AtomicLong clock = new AtomicLong(1_000_000);

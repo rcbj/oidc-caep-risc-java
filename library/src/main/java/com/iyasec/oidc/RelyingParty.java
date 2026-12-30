@@ -550,8 +550,62 @@ public final class RelyingParty {
             return new LinkedHashMap<>(markers);
         }
 
+        /**
+         * The most bytes kept for removed sessions whose owner is not known
+         * yet, across every capture in this process. Past it a captured
+         * session is not removed, and its revocation stays pending.
+         */
+        public static final long KEPT_BYTES_MAX = 64L * 1024 * 1024;
+        private static final java.util.concurrent.atomic.AtomicLong KEPT_BYTES = new java.util.concurrent.atomic.AtomicLong();
+
+        /** An estimate of what one stored session holds in memory. */
+        static long sizeOf(SessionTokens stored) {
+            long chars = 0;
+            for (String field : new String[] {stored.subject(), stored.accessToken(), stored.tokenType(), stored.refreshToken(),
+                    stored.idToken(), stored.scope()}) {
+                if (field != null) chars += field.length();
+            }
+            return 2 * chars + 128;
+        }
+
+        /** Reserves room for {@code size} kept bytes; false when the reserve is full. */
+        static boolean reserve(long size) {
+            while (true) {
+                long now = KEPT_BYTES.get();
+                if (now + size > KEPT_BYTES_MAX) return false;
+                if (KEPT_BYTES.compareAndSet(now, now + size)) return true;
+            }
+        }
+
+        static void release(long size) {
+            KEPT_BYTES.addAndGet(-size);
+        }
+
+        /** The bytes kept now, across every capture in this process. */
+        public static long keptBytes() {
+            return KEPT_BYTES.get();
+        }
+
+        /**
+         * Keeps a removed session's bytes, whose size is already reserved.
+         * Always kept: only a captured slot gets here, so it is bounded by
+         * the capture's {@link #MAX}.
+         */
         synchronized void keepUnresolved(String slot, SessionTokens stored) {
-            if (unresolved.containsKey(slot) || unresolved.size() < MAX) unresolved.put(slot, stored);
+            SessionTokens before = unresolved.put(slot, stored);
+            if (before != null) release(sizeOf(before));
+        }
+
+        /** Takes over another capture's kept bytes (it is discarded after). */
+        synchronized void adopt(String slot, SessionTokens stored) {
+            KEPT_BYTES.addAndGet(sizeOf(stored));
+            keepUnresolved(slot, stored);
+        }
+
+        /** Gives back every kept byte; for a capture that is dropped. */
+        public synchronized void discard() {
+            unresolved.values().forEach(stored -> release(sizeOf(stored)));
+            unresolved.clear();
         }
 
         synchronized Map<String, SessionTokens> unresolvedSnapshot() {
@@ -559,7 +613,15 @@ public final class RelyingParty {
         }
 
         synchronized void settle(String slot) {
-            unresolved.remove(slot);
+            SessionTokens gone = unresolved.remove(slot);
+            if (gone != null) release(sizeOf(gone));
+        }
+
+        /** Moves the kept bytes of {@code from} into {@code into}, and empties {@code from}. */
+        public static void fold(UnreadableSessions from, UnreadableSessions into) {
+            if (from == null || from == into) return;
+            if (into != null) from.unresolvedSnapshot().forEach(into::adopt);
+            from.discard();
         }
 
         /** Whether a removed session's owner is not known yet, so its other sessions are still to be revoked. */
@@ -577,8 +639,8 @@ public final class RelyingParty {
             UnreadableSessions out = new UnreadableSessions();
             if (b != null) b.snapshot().forEach(out::put);
             if (a != null) a.snapshot().forEach(out::put);
-            if (b != null) b.unresolvedSnapshot().forEach(out::keepUnresolved);
-            if (a != null) a.unresolvedSnapshot().forEach(out::keepUnresolved);
+            if (b != null) b.unresolvedSnapshot().forEach(out::adopt);
+            if (a != null) a.unresolvedSnapshot().forEach(out::adopt);
             Boolean la = a == null ? null : a.listedState();
             Boolean lb = b == null ? null : b.listedState();
             if (la != null) out.noteListing(la);
@@ -611,7 +673,7 @@ public final class RelyingParty {
      */
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
             UnreadableSessions captured, UnreadableSessions unreadable) {
-        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, captured, unreadable, null, null);
+        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, captured, unreadable, null, null, null);
     }
 
     /**
@@ -626,7 +688,8 @@ public final class RelyingParty {
      * every pass has read its lists.
      */
     private int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
-            UnreadableSessions captured, UnreadableSessions unreadable, UnreadableSessions fresh, boolean[] listingsRead) {
+            UnreadableSessions captured, UnreadableSessions unreadable, UnreadableSessions fresh, boolean[] listingsRead,
+            Map<String, SessionTokens> removedUnread) {
         SessionCache cache = sessions;
         java.util.Set<String> slots = new java.util.LinkedHashSet<>();
         // One pass goes on past whatever it cannot read or remove now, and
@@ -675,7 +738,8 @@ public final class RelyingParty {
         // capture that is not complete deletes nothing unread.
         Map<String, String> seen = captured == null ? null : captured.listed() ? captured.snapshot() : Map.of();
         if (seen != null) slots.addAll(seen.keySet());
-        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure);
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure,
+                removedUnread);
         if (failure[0] != null) {
             throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
                     failure[0]);
@@ -698,20 +762,21 @@ public final class RelyingParty {
         RuntimeException[] failure = {null};
         java.util.Set<String> slots = java.util.Set.of(cache.sessionSlot(sessionId));
         Map<String, String> seen = captured == null ? null : captured.listed() ? captured.snapshot() : Map.of();
-        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure);
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure,
+                null);
         if (failure[0] != null) throw new OidcError("session", "the cached session could not be removed now; try again", failure[0]);
         return removed > 0;
     }
 
     private static int revokeSlots(SessionCache cache, java.util.Set<String> slots, long createdAtOrBefore, Map<String, String> captured,
-            boolean captureListed, UnreadableSessions unreadable, RuntimeException[] failure) {
+            boolean captureListed, UnreadableSessions unreadable, RuntimeException[] failure, Map<String, SessionTokens> removedUnread) {
         int removed = 0;
         Map<String, String> found = new LinkedHashMap<>();
         // Each goes out of every list it is in (its sid and email lists as
         // well as the one it was found through), so dead slots do not pile up.
         for (String slot : slots) {
             try {
-                SessionCache.Revoked done = cache.revokeSlot(slot, createdAtOrBefore, captured, found, captureListed);
+                SessionCache.Revoked done = cache.revokeSlot(slot, createdAtOrBefore, captured, found, captureListed, removedUnread);
                 if (done == SessionCache.Revoked.REMOVED) removed++;
                 if (done == SessionCache.Revoked.UNREADABLE && failure[0] == null) {
                     failure[0] = new OidcError("session", "a cached session cannot be opened by this process yet");
@@ -781,9 +846,11 @@ public final class RelyingParty {
                 }
             });
         }
-        // The captured sessions whose owner cannot be found now, as stored
-        // before this pass removes them.
-        Map<String, SessionTokens> removing = new LinkedHashMap<>();
+        // The slots whose owner cannot be found now, and the bytes of the
+        // captured sessions the first pass removes (kept by the same
+        // compare-and-set that removes each).
+        java.util.Set<String> unknown = new java.util.LinkedHashSet<>();
+        Map<String, SessionTokens> removedUnread = captured != null && captured.listed() ? new LinkedHashMap<>() : null;
         try {
             for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
                 try {
@@ -801,11 +868,7 @@ public final class RelyingParty {
                     if (captured == null || !captured.listed()) {
                         if (failure == null) failure = unavailable;
                     } else {
-                        SessionTokens stored = cache.storedOf(slot);
-                        String marker = captured.snapshot().get(slot);
-                        if (stored != null && marker != null && marker.equals(SessionCache.markerOf(stored))) {
-                            removing.put(slot, stored);
-                        }
+                        unknown.add(slot);
                     }
                 } catch (RuntimeException err) {
                     // An owner not known yet: found again on redelivery.
@@ -830,7 +893,7 @@ public final class RelyingParty {
         for (String owner : passes) {
             try {
                 removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore, captured, unreadable,
-                        fresh, listingsRead);
+                        fresh, listingsRead, first ? removedUnread : null);
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (failure == null) failure = err;
@@ -845,9 +908,12 @@ public final class RelyingParty {
             // The named session still ends; what it held is kept so its
             // owner can be found once it can be opened, and the revocation
             // stays pending until then.
-            removing.forEach((slot, stored) -> {
-                if (!stored.equals(cache.storedOf(slot))) captured.keepUnresolved(slot, stored);
-            });
+            if (removedUnread != null) {
+                removedUnread.forEach((slot, stored) -> {
+                    if (unknown.contains(slot)) captured.keepUnresolved(slot, stored);
+                    else UnreadableSessions.release(UnreadableSessions.sizeOf(stored));
+                });
+            }
             if (failure == null) for (String slot : resolved) captured.settle(slot);
             if (failure == null && captured.ownersUnresolved()) {
                 failure = new OidcError("session", "the owner of a removed cached session is not known yet");

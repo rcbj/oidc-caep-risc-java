@@ -253,6 +253,20 @@ final class SessionCache {
      */
     Revoked revokeSlot(String slot, long createdAtOrBefore, Map<String, String> captured, Map<String, String> unreadable,
             boolean captureListed) {
+        return revokeSlot(slot, createdAtOrBefore, captured, unreadable, captureListed, null);
+    }
+
+    /**
+     * As above. With {@code removedUnread}, a captured session this process
+     * cannot open is removed only when its bytes can be kept: the bytes of a
+     * removed session are kept by the same compare-and-set that removes it,
+     * put in {@code removedUnread} with their size reserved
+     * ({@link RelyingParty.UnreadableSessions#KEPT_BYTES_MAX}). When the
+     * reserve is full it is not removed, and the answer is
+     * {@link Revoked#UNREADABLE}, so the revocation stays pending.
+     */
+    Revoked revokeSlot(String slot, long createdAtOrBefore, Map<String, String> captured, Map<String, String> unreadable,
+            boolean captureListed, Map<String, SessionTokens> removedUnread) {
         for (int attempt = 0; attempt < 2; attempt++) {
             SessionTokens stored = store.get(slot);
             if (stored == null) return Revoked.ABSENT;
@@ -271,7 +285,25 @@ final class SessionCache {
                 if (seen != null && seen.equals(marker)) {
                     // The sign-in captured at the first failure: its lists
                     // keep the dead slot until it is pruned.
-                    if (store.compareAndSet(slot, stored, null)) return Revoked.REMOVED;
+                    if (removedUnread == null) {
+                        if (store.compareAndSet(slot, stored, null)) return Revoked.REMOVED;
+                        continue;
+                    }
+                    long size = RelyingParty.UnreadableSessions.sizeOf(stored);
+                    if (!RelyingParty.UnreadableSessions.reserve(size)) return Revoked.UNREADABLE;
+                    boolean gone;
+                    try {
+                        gone = store.compareAndSet(slot, stored, null);
+                    } catch (RuntimeException err) {
+                        RelyingParty.UnreadableSessions.release(size);
+                        throw err;
+                    }
+                    if (gone) {
+                        SessionTokens before = removedUnread.put(slot, stored);
+                        if (before != null) RelyingParty.UnreadableSessions.release(RelyingParty.UnreadableSessions.sizeOf(before));
+                        return Revoked.REMOVED;
+                    }
+                    RelyingParty.UnreadableSessions.release(size);
                     continue;
                 }
                 if (seen != null) return Revoked.KEPT;
@@ -316,11 +348,6 @@ final class SessionCache {
         SessionTokens tokens = decode(slot, stored, new LinkedHashMap<>());
         if (tokens == null || expired(tokens, now())) return null;
         return tokens.subject();
-    }
-
-    /** What a slot holds now, as stored, or null. */
-    SessionTokens storedOf(String slot) {
-        return store.get(slot);
     }
 
     /**

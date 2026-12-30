@@ -63,13 +63,24 @@ final class RevocationRetries {
                         : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
                                 Math.max(before.issuedAtMs(), retry.issuedAtMs()),
                                 com.iyasec.oidc.RelyingParty.UnreadableSessions.union(before.captured(), retry.captured()));
+                if (before != null) {
+                    // Their kept bytes are the union's now.
+                    com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(before.captured(), null);
+                    com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(retry.captured(), null);
+                }
                 retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {
                 String oldest = retries.keySet().iterator().next();
-                log.error("ssf-retry-limit: a revocation of cached sessions (" + retries.get(oldest).eventType()
-                        + ") is dropped from the retry list, which is full");
-                retries.remove(oldest);
+                Retry dropped = retries.remove(oldest);
+                if (unresolved(dropped)) {
+                    log.error("ssf-retry-limit: a revocation of cached sessions (" + dropped.eventType()
+                            + ") is dropped from the retry list, which is full, before the owner of a removed session could be found");
+                } else {
+                    log.error("ssf-retry-limit: a revocation of cached sessions (" + dropped.eventType()
+                            + ") is dropped from the retry list, which is full");
+                }
+                com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(dropped.captured(), null);
             }
         }
     }
@@ -103,7 +114,7 @@ final class RevocationRetries {
             if (now - start >= PER_POLL_MS) break;
             tried++;
             boolean done = now - retry.since() >= keepMs;
-            if (done && retry.captured() != null && retry.captured().ownersUnresolved()) {
+            if (done && unresolved(retry)) {
                 log.error("ssf-retry-owner-unknown: a revocation of cached sessions reached its retry deadline"
                         + " before the owner of a removed session could be found, and is dropped");
             }
@@ -118,9 +129,16 @@ final class RevocationRetries {
             synchronized (retries) {
                 // Only if it is still the entry that was tried: a newer
                 // keep of the same event and subject replaced it meanwhile.
-                if (retries.get(retry.key()) == retry) {
+                Retry current = retries.get(retry.key());
+                if (current == retry) {
                     retries.remove(retry.key());
                     if (!done) retries.put(retry.key(), retry);
+                    else com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(retry.captured(), null);
+                } else {
+                    // Replaced or dropped meanwhile: what this try kept goes
+                    // to the entry that replaced it, or is given back.
+                    com.iyasec.oidc.RelyingParty.UnreadableSessions.fold(retry.captured(),
+                            current == null ? null : current.captured());
                 }
             }
         }
@@ -128,6 +146,10 @@ final class RevocationRetries {
             // Once per poll: the rest wait for the next, from where this one stopped.
             log.info("ssf: " + (waiting - tried) + " revocation(s) kept for retry wait for the next poll; this poll's retry budget ran out");
         }
+    }
+
+    private static boolean unresolved(Retry retry) {
+        return retry != null && retry.captured() != null && retry.captured().ownersUnresolved();
     }
 
     int size() {

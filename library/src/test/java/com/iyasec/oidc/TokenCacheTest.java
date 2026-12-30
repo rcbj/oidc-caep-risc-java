@@ -628,10 +628,15 @@ class TokenCacheTest {
         volatile String failGetFor;
         volatile String loseCasFor;
 
+        /** A slot whose reads start failing once it has been removed. */
+        volatile String failGetOnceRemoved;
+
         @Override
         public boolean compareAndSet(String slot, SessionTokens expected, SessionTokens next) {
             if (slot.equals(loseCasFor)) return false;
-            return SessionStore.super.compareAndSet(slot, expected, next);
+            boolean done = SessionStore.super.compareAndSet(slot, expected, next);
+            if (done && next == null && slot.equals(failGetOnceRemoved)) failGetFor = slot;
+            return done;
         }
     }
 
@@ -1122,6 +1127,7 @@ class TokenCacheTest {
                 "pending until cy's owner is found");
         assertNull(web.sessionTokens("cy-1"), "removed on the try after the capture completed");
         assertTrue(captured.ownersUnresolved(), "kept to find cy's owner later");
+        captured.discard();
         assertNotNull(web.sessionTokens("dee-2"), "a sign-in between the two tries survives");
         assertNotNull(web.sessionTokens("dee-3"), "signed in after the bound");
     }
@@ -1191,7 +1197,48 @@ class TokenCacheTest {
      */
     @Test
     void anOwnerFoundAfterTheirSessionWasRemovedLosesTheirOtherSessionsToo() throws Exception {
+        ownerFoundLater(new AppStore(), null);
+    }
+
+    /** The bytes of a removed session are kept by the compare-and-set that removes it: a read of the slot failing after it changes nothing. */
+    @Test
+    void theBytesOfARemovedSessionAreKeptWhenTheSlotCannotBeReadAfter() throws Exception {
+        FailingStore store = new FailingStore();
+        ownerFoundLater(store, store);
+    }
+
+    /** Past the reserve for kept bytes, a captured session is not removed and the revocation stays pending. */
+    @Test
+    void pastTheReserveACapturedSessionIsNotRemoved() throws Exception {
         AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "fay^S", "fay-1");
+        signInAs(mid, "gus^S", "gus-1");
+        long bound = System.currentTimeMillis();
+        Thread.sleep(5);
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+        long filler = RelyingParty.UnreadableSessions.KEPT_BYTES_MAX - RelyingParty.UnreadableSessions.keptBytes();
+        assertTrue(RelyingParty.UnreadableSessions.reserve(filler));
+        try {
+            assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+            assertNotNull(web.sessionTokens("fay-1"), "not removed while its bytes cannot be kept");
+            assertFalse(captured.ownersUnresolved());
+        } finally {
+            RelyingParty.UnreadableSessions.release(filler);
+        }
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
+        assertNull(web.sessionTokens("fay-1"), "removed once there is room");
+        captured.discard();
+    }
+
+    private void ownerFoundLater(SessionStore store, FailingStore failing) throws Exception {
         CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
         CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
         CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
@@ -1207,8 +1254,13 @@ class TokenCacheTest {
         captured.noteListing(false);
         assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null));
         assertTrue(captured.listed());
+        if (failing != null) failing.failGetOnceRemoved = worker.sessionCache().sessionSlot("cy-1");
         assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of(), bound, captured, null),
                 "pending while the owner is not known");
+        if (failing != null) {
+            failing.failGetOnceRemoved = null;
+            failing.failGetFor = null;
+        }
         assertNull(web.sessionTokens("cy-1"), "the named session ends");
         assertNotNull(web.sessionTokens("cy-2"), "its owner is not known yet");
         assertTrue(captured.ownersUnresolved());
