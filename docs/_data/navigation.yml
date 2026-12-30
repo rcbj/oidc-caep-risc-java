@@ -4,6 +4,7 @@
   items:
     - { title: Overview, url: / }
     - { title: Signature and encryption algorithms, url: /algorithms.html }
+    - { title: The sign-in token cache, url: /token-cache.html }
     - { title: Using the iya-sts Remote PEP, url: /remote-pep.html }
 
 - section: Source

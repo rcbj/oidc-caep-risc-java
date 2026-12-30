@@ -1,6 +1,6 @@
 # oidc-caep-risc
 
-A confidential OpenID Connect relying party for a traditional Java application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. JSON Web Signature and JWE use the JDK (JCA) and Bouncy Castle's lightweight API ([signature algorithms](docs/algorithms.md#signature-algorithms), [encryption algorithms](docs/algorithms.md#encryption-algorithms)). This library does not wrap an OpenID Connect framework.
+A confidential OpenID Connect relying party for a traditional Java application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. JSON Web Signature and JWE use Nimbus JOSE+JWT where a released version supports the algorithm, and this library's own code on Bouncy Castle's lightweight API for the post-quantum and other algorithms it does not support yet; [signature algorithms](docs/algorithms.md#signature-algorithms) and [encryption algorithms](docs/algorithms.md#encryption-algorithms) name the provider of each. This library does not wrap an OpenID Connect framework.
 
 JSON configuration keys are the same names the Node library `oidc-caep-risc-nodejs` reads. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -8,7 +8,7 @@ The license is MIT. `develop` may be ahead of `main`. A pull request merged into
 
 ## Usage
 
-Java 17. Group `com.iyasec`, artifact `oidc-caep-risc`, version `0.2.0`.
+Java 17. Group `com.iyasec`, artifact `oidc-caep-risc`, version `0.3.0`.
 
 ```java
 RelyingParty rp = RelyingParty.fromFile("oidc.json");
@@ -28,7 +28,7 @@ These defaults and checks apply whether the relying party is created from a file
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a pushed authorization endpoint, and always when it sets `require_pushed_authorization_requests`. `always` fails at creation without the endpoint. `never` fails at creation when the provider requires PAR. |
 | `dpop` | `auto` | RFC 9449. `auto` uses DPoP when the provider's `dpop_signing_alg_values_supported` lists an algorithm the DPoP key signs (`ES256` for the generated key, or `dpopAlg`). `always` fails at creation otherwise. `never` sends no proofs. |
 | `dpopKey` | unset | The DPoP private key: PKCS#8 PEM of any [signing key type](docs/algorithms.md#signed-by-the-library), SEC 1 PEM (EC), or a private JWK (a JSON object or its text; AKP keys and composites included), as the value itself, `file:<path>`, `env:<NAME>` or a path. Unset, a key is generated when the relying party is created and held in memory only. Name one when several processes share sessions. |
-| `dpopAlg` | unset | The DPoP proof algorithm. It must fit the key and be in the provider's `dpop_signing_alg_values_supported`. Unset: `ES256` for a generated key, else the first of the key's algorithms the provider lists. A generated key is made for `dpopAlg`. |
+| `dpopAlg` | unset | The DPoP proof algorithm. It must fit the key and be in the provider's `dpop_signing_alg_values_supported`. Unset: `ES256` for a generated key, else the first of the key's algorithms the provider lists. A generated key is made for `dpopAlg`. Post-quantum proofs make large headers: see [Request size](docs/algorithms.md#request-size-with-post-quantum-dpop). |
 | `privateKey` / `privateKeyAlg` / `privateKeyKid` | unset | The `private_key_jwt` key (as `dpopKey`), the assertion algorithm and an optional header `kid`. `privateKeyAlg` must fit the key and, when the provider publishes `token_endpoint_auth_signing_alg_values_supported`, be in it; unset, the key's first algorithm the provider lists (`RS256` for RSA). |
 | `decryptionKeys` | unset | The client's private JWE decryption keys: a JWK Set, a list of JWKs, or `file:<path>`/`env:<NAME>`/a path to one. Each must fit an [accepted key management algorithm](docs/algorithms.md#encryption-algorithms); RSA keys are 2048 bits or more. Unset, an encrypted ID Token or UserInfo response is refused. |
 | `allowCbcJwe` | `false` | Accept `A128CBC-HS256`, `A192CBC-HS384` and `A256CBC-HS512` content encryption (iya-sts's `crypto.allowCbcJwe`). Off, only the GCM encs are accepted. |
@@ -60,7 +60,7 @@ When `acr_values` is requested, the ID token from the code exchange must carry `
 
 ## The sign-in token cache
 
-`complete(query, transaction, sessionId)` keeps the sign-in's tokens under the application's session identifier. `complete(query, transaction)` keeps them under a new random handle, returned as `Login.sessionId`. `sessionAccessToken(sessionId)` returns the cached access token while it has more than 30 seconds left, and otherwise refreshes it (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh removes the entry and throws `OidcError` with code `session`. `removeSession(sessionId)` clears the entry: call it on sign-out and from the receiver's `onEndSessions` callback (a CAEP `session-revoked`). The default store is `MemorySessionStore`; `rp.sessionStore(store)` installs any `SessionStore`, for example one shared by several processes.
+`complete(query, transaction, sessionId)` keeps the sign-in's tokens under the application's session identifier. `complete(query, transaction)` keeps them under a new random handle, returned as `Login.sessionId`. `sessionAccessToken(sessionId)` returns the cached access token while it has more than 30 seconds left, and otherwise refreshes it (with a DPoP proof when DPoP is in use) and updates the cache. A failed refresh removes the entry and throws `OidcError` with code `session`. `removeSession(sessionId)` clears the entry: call it on sign-out and from the receiver's `onEndSessions` callback (a CAEP `session-revoked`). The default store is `MemorySessionStore`; `rp.sessionStore(store)` installs any `SessionStore`, for example one shared by several processes, and `rp.sessionStore(store, keys)` seals its entries. Entries are encrypted, kept under hashed slots, expire after 24 hours idle or 30 days (`tokenCache`), and are removed on Shared Signals events by a receiver built with `.relyingParty(rp)`: **[docs/token-cache.md](docs/token-cache.md)** lists every option and default.
 
 ```java
 RelyingParty.Login who = rp.complete(query, request, localSessionId);
@@ -73,9 +73,9 @@ Map<String, Object> claims = rp.userinfo(token.accessToken, token.tokenType, who
 One `RelyingParty` serves every user of a web application: share it across request threads. `authorize`, `complete`, `sessionAccessToken`, `removeSession`, `refresh`, `clientCredentials`, `userinfo`, `decide` and `decideSession` may be called concurrently, for the same session or for different ones.
 
 - An authorization code is accepted once, however many threads present it.
-- `sessionAccessToken` and `removeSession` take the same lock for a session, so a sign-out (or a `session-revoked`) during a refresh wins: the refresh cannot put the tokens back.
+- `sessionAccessToken` refreshes a session once however many threads ask, and writes the result by compare-and-set, so a sign-out (or a `session-revoked`) during a refresh wins: the refresh cannot put the tokens back.
 - The provider's JWKS and the client credentials token are cached and refreshed single-flight: concurrent callers share one request.
-- `MemorySessionStore` is thread-safe. A `SessionStore` you install must be too; the relying party serialises its writes for one session, not across sessions.
+- `MemorySessionStore` is thread-safe. A `SessionStore` you install must be too, and should implement `compareAndSet` with its own conditional write ([docs/token-cache.md](docs/token-cache.md#refresh)).
 
 One `SignalsReceiver` serves the application as well. `track` and `untrack` may be called from request threads while it polls; `start`, `stop` and `pollOnce` may be called from any thread, and concurrent calls to `start` make one stream and one poll loop. `onEndSessions` and the event handlers run on the poll thread, so what they touch must be thread-safe. Register handlers with `on` before `start`. `MemorySessionIndex` is thread-safe.
 
@@ -109,7 +109,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 A caught exception is written to `java.lang.System.Logger` with its stack. The JDK sends that logger to `java.util.logging` unless the application installs a `System.LoggerFinder`. Where this library already threw `OidcError`, it still throws `OidcError`, and the caught exception is the cause.
 
-A catch that recovers does not throw. It is still logged. A poll is retried, the next signing key is tried, an HTTP error body is read, sign-out still finishes after a revoke fails, and a Shared Signals handler that throws does not stop acknowledgement of that event. Passing a `OidcError` through is not logged again: the foreign exception was logged where it was caught.
+A catch that recovers does not throw. It is still logged. A poll is retried, the next signing key is tried, an HTTP error body is read, sign-out still finishes after a revoke fails, and a Shared Signals handler that throws, an `Error` included, does not stop acknowledgement of that event. The Shared Signals poll loop backs off (four poll intervals, at least one second and at most a minute) and polls again after any failure; `pollIntervalMs` and `maxEvents` must be at least 1, and `isRunning()` says whether it still polls; an interrupt of the loop stops it and reports the event stream down; a `VirtualMachineError` stops it, reports the event stream down, and is rethrown. A caller of `pollOnce()` gets the poll's error. Passing a `OidcError` through is not logged again: the foreign exception was logged where it was caught.
 
 ## Tests
 

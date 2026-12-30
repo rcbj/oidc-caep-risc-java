@@ -347,6 +347,45 @@ class RelyingPartyTest {
         assertEquals(1, stub.nonceChallenges.get());
     }
 
+    /** The length of a real access token iya-sts signs with ML-DSA-87. The stub's token is filler of that length. */
+    static final int ML_DSA_87_TOKEN_LENGTH = 7000;
+
+    /** A relying party with an ML-DSA-87 DPoP key: with a token that long, about 18 KB of headers (rcbj/iya-sts#3238). */
+    static RelyingParty mlDsa87RelyingParty() {
+        stub.dpopAlgs = List.of("ML-DSA-87");
+        stub.accessTokenLength = ML_DSA_87_TOKEN_LENGTH;
+        return RelyingParty.create(with(with(config(), "dpop", "always"), "dpopAlg", "ML-DSA-87"));
+    }
+
+    @Test
+    void anMlDsa87RequestOver16KbIsSentWhole() throws Exception {
+        RelyingParty rp = mlDsa87RelyingParty();
+        RelyingParty.Login login = signIn(rp).login;
+        assertEquals(ML_DSA_87_TOKEN_LENGTH, login.accessToken.length());
+        assertEquals("user-1", rp.userinfo(login.accessToken, login.subject).get("sub"));
+        assertEquals(1, stub.userinfoRequests.size());
+        UserinfoRequest sent = stub.userinfoRequests.get(0);
+        assertEquals("DPoP " + login.accessToken, sent.authorization());
+        // checkProof verified this proof's signature, which covers all of it, and its ath.
+        assertEquals(rp.dpop().thumbprint(), proof("/userinfo", null).get("jkt"));
+        String[] parts = sent.dpop().split("\\.", -1);
+        assertEquals("ML-DSA-87", Jsons.map(Jsons.read(new String(Codec.b64UrlDecode(parts[0], "h"), StandardCharsets.UTF_8))).get("alg"));
+        assertEquals(4627, Codec.b64UrlDecode(parts[2], "s").length, "an ML-DSA-87 signature is 4627 octets");
+        int size = sent.authorization().length() + sent.dpop().length();
+        System.out.println("Authorization and DPoP headers: " + size + " characters");
+        assertTrue(size > 16_384, "the two headers are only " + size + " characters");
+    }
+
+    @Test
+    void a431ToALargeRequestNamesTheStatus() throws Exception {
+        RelyingParty rp = mlDsa87RelyingParty();
+        RelyingParty.Login login = signIn(rp).login;
+        stub.userinfoStatus = 431;
+        OidcError refused = assertThrows(OidcError.class, () -> rp.userinfo(login.accessToken, login.subject));
+        assertEquals("userinfo answered 431", refused.getMessage());
+        assertEquals(1, stub.userinfoRequests.size(), "asked once: the refusal is not retried");
+    }
+
     @Test
     void dpopOnEveryCallToTheTransmitter() throws Exception {
         stub.dpopAlgs = List.of("ES256");
@@ -594,17 +633,17 @@ class RelyingPartyTest {
         stub.expiresIn = 20;
         Signed shortLived = signIn(rp);
         assertNotNull(shortLived.login.sessionId, "complete() without an identifier returns a handle");
-        assertNotNull(rp.sessionStore().get(shortLived.login.sessionId));
+        assertNotNull(rp.sessionTokens(shortLived.login.sessionId));
         RelyingParty.Credentials renewed = rp.sessionAccessToken(shortLived.login.sessionId);
         assertNotEquals(shortLived.login.accessToken, renewed.accessToken);
         assertEquals(rp.dpop().thumbprint(), proof("/token", "refresh_token").get("jkt"));
-        assertEquals(renewed.accessToken, rp.sessionStore().get(shortLived.login.sessionId).accessToken());
+        assertEquals(renewed.accessToken, rp.sessionTokens(shortLived.login.sessionId).accessToken());
         assertEquals("user-1", rp.userinfo(renewed.accessToken, renewed.tokenType, "user-1").get("sub"));
 
         stub.refresh.clear();
         OidcError refused = assertThrows(OidcError.class, () -> rp.sessionAccessToken(shortLived.login.sessionId));
         assertEquals("session", refused.code);
-        assertNull(rp.sessionStore().get(shortLived.login.sessionId), "a failed refresh removes the entry");
+        assertNull(rp.sessionTokens(shortLived.login.sessionId), "a failed refresh removes the entry");
 
         rp.removeSession("app-session-1");
         assertMessage("no tokens", () -> rp.sessionAccessToken("app-session-1"));
@@ -633,12 +672,17 @@ class RelyingPartyTest {
         RelyingParty rp = RelyingParty.create(config()).sessionStore(store);
         RelyingParty.Transaction request = rp.authorize();
         RelyingParty.Login login = rp.complete(query(manual(request.url).location), request, "s-9");
-        assertEquals("user-1", shared.get("s-9").subject());
-        assertEquals("Bearer", shared.get("s-9").tokenType());
+        // An application store with no key provider: unsealed as before,
+        // under the SHA-256 slot of the session id (docs/token-cache.md).
+        String slot = CacheSeal.slot(null, SessionCache.NS_SESSION, "s-9");
+        assertEquals("user-1", shared.get(slot).subject());
+        assertEquals("Bearer", shared.get(slot).tokenType());
         assertEquals(login.accessToken, rp.sessionAccessToken("s-9").accessToken);
         rp.removeSession("s-9");
-        assertTrue(shared.isEmpty());
-        assertEquals(List.of("put s-9", "get s-9", "remove s-9"), calls);
+        assertTrue(shared.isEmpty(), "the session and its index entries are gone: " + shared.keySet());
+        assertTrue(calls.contains("put " + slot));
+        assertTrue(calls.contains("remove " + slot));
+        assertTrue(calls.stream().noneMatch(call -> call.contains("s-9")), "the raw id never reaches the store: " + calls);
     }
 
     static Map<String, Object> proof(String path, String grant) {
@@ -848,6 +892,13 @@ class RelyingPartyTest {
                 json(exchange, 200, Map.of("keys", List.of(providerJwk)));
                 return;
             }
+            if ("/userinfo".equals(path)) {
+                stub.userinfoRequests.add(new UserinfoRequest(header(exchange, "authorization"), header(exchange, "dpop")));
+                if (stub.userinfoStatus != 0) {
+                    json(exchange, stub.userinfoStatus, Map.of("error", "refused"));
+                    return;
+                }
+            }
             if ("/userinfo".equals(path) || "/resource".equals(path)) {
                 String token = presented(exchange, path);
                 if (token == null) return;
@@ -921,10 +972,17 @@ class RelyingPartyTest {
                 }
                 Map<String, String> row = new LinkedHashMap<>();
                 // login_hint names the person, so several users can sign in at once.
-                String who = params.getOrDefault("login_hint", "");
+                // A login_hint "name~n" signs the same person in under a
+                // provider session of its own ("sid-name~n"); "name^s" signs
+                // them in under the provider session "sid-s", which several
+                // people may share.
+                String hint = params.getOrDefault("login_hint", "");
+                String shared = hint.contains("^") ? hint.substring(hint.indexOf('^') + 1) : null;
+                String bare = shared == null ? hint : hint.substring(0, hint.indexOf('^'));
+                String who = bare.contains("~") ? bare.substring(0, bare.indexOf('~')) : bare;
                 row.put("sub", who.isEmpty() ? "user-1" : who);
                 row.put("email", (who.isEmpty() ? "user-1" : who) + "@example.com");
-                row.put("sid", who.isEmpty() ? "sid-1" : "sid-" + who);
+                row.put("sid", shared != null ? "sid-" + shared : hint.isEmpty() ? "sid-1" : "sid-" + hint);
                 row.put("nonce", params.getOrDefault("nonce", ""));
                 row.put("redirect", redirect);
                 row.put("challenge", challenge);
@@ -956,6 +1014,7 @@ class RelyingPartyTest {
                     return;
                 }
                 if ("refresh_token".equals(grant)) {
+                    stub.refreshHits.incrementAndGet();
                     java.util.concurrent.CountDownLatch arrived = stub.refreshArrived;
                     if (arrived != null) {
                         arrived.countDown();
@@ -1027,6 +1086,7 @@ class RelyingPartyTest {
 
     static Map<String, Object> tokenFor(Map<String, String> row, String tokenType) throws Exception {
         String access = "at-" + stub.serial.incrementAndGet();
+        access += "x".repeat(Math.max(0, stub.accessTokenLength - access.length()));
         String refresh = "rt-" + stub.serial.incrementAndGet();
         long now = System.currentTimeMillis() / 1000;
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -1038,6 +1098,8 @@ class RelyingPartyTest {
         if (row.get("acr") != null) payload.put("acr", row.get("acr"));
         payload.put("nonce", row.get("nonce"));
         payload.put("email", row.get("email"));
+        // A login_hint starting "unverified" signs in a person whose email is not verified.
+        payload.put("email_verified", !row.get("sub").startsWith("unverified"));
         payload.put("name", "Demo User");
         payload.put("preferred_username", row.get("sub"));
         payload.put("sid", row.get("sid"));
@@ -1181,6 +1243,7 @@ class RelyingPartyTest {
     interface Throwing { void run() throws Exception; }
 
     record Manual(int status, String location) {}
+    record UserinfoRequest(String authorization, String dpop) {}
     record Signed(RelyingParty.Transaction request, Map<String, String> query, RelyingParty.Login login) {}
 
     /** The access token a resource request presents, after the stub's DPoP checks; null when it already answered. */
@@ -1220,11 +1283,12 @@ class RelyingPartyTest {
         Map<String, Object> header = Jsons.map(Jsons.read(new String(Codec.b64UrlDecode(parts[0], "h"), StandardCharsets.UTF_8)));
         Map<String, Object> payload = Jsons.map(Jsons.read(new String(Codec.b64UrlDecode(parts[1], "p"), StandardCharsets.UTF_8)));
         if (!"dpop+jwt".equals(header.get("typ"))) throw new IllegalArgumentException("typ");
-        if (!"ES256".equals(header.get("alg"))) throw new IllegalArgumentException("alg");
+        String alg = String.valueOf(header.get("alg"));
+        if (!List.of("ES256", "ML-DSA-87").contains(alg)) throw new IllegalArgumentException("alg");
         Map<String, Object> jwk = Jsons.map(header.get("jwk"));
-        if (jwk == null || jwk.containsKey("d")) throw new IllegalArgumentException("jwk");
+        if (jwk == null || jwk.containsKey("d") || jwk.containsKey("priv")) throw new IllegalArgumentException("jwk");
         byte[] input = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
-        if (!JwsCrypto.verify(JwsCrypto.publicKey(jwk), "ES256", input, Codec.b64UrlDecode(parts[2], "s"))) {
+        if (!JwsAlgorithms.verify(jwk, alg, input, Codec.b64UrlDecode(parts[2], "s"))) {
             throw new IllegalArgumentException("signature");
         }
         if (!method.equals(payload.get("htm"))) throw new IllegalArgumentException("htm");
@@ -1244,7 +1308,10 @@ class RelyingPartyTest {
     }
 
     static String thumbprint(Map<String, Object> jwk) throws Exception {
-        String canonical = "{\"crv\":\"" + jwk.get("crv") + "\",\"kty\":\"" + jwk.get("kty") + "\",\"x\":\"" + jwk.get("x") + "\",\"y\":\"" + jwk.get("y") + "\"}";
+        // RFC 9964: an AKP key's thumbprint is over alg, kty and pub.
+        String canonical = "AKP".equals(jwk.get("kty"))
+                ? "{\"alg\":\"" + jwk.get("alg") + "\",\"kty\":\"AKP\",\"pub\":\"" + jwk.get("pub") + "\"}"
+                : "{\"crv\":\"" + jwk.get("crv") + "\",\"kty\":\"" + jwk.get("kty") + "\",\"x\":\"" + jwk.get("x") + "\",\"y\":\"" + jwk.get("y") + "\"}";
         return Codec.b64UrlEncode(MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8)));
     }
 
@@ -1269,6 +1336,12 @@ class RelyingPartyTest {
         volatile boolean unsignedInner;
         /** When set, UserInfo answers a signed JWT (encrypted when encryptTo is set). */
         volatile boolean userinfoJwt;
+        /** Pads access tokens with filler to this many characters, the size of a real post-quantum JWT. */
+        volatile int accessTokenLength;
+        /** When not 0, UserInfo reads the request and answers this status, as a server that refuses it does. */
+        volatile int userinfoStatus;
+        /** The Authorization and DPoP headers of every UserInfo request, as they arrived. */
+        final List<UserinfoRequest> userinfoRequests = new CopyOnWriteArrayList<>();
         volatile String asNonce;
         volatile String rsNonce;
         volatile String forceTokenType;
@@ -1280,6 +1353,7 @@ class RelyingPartyTest {
         final java.util.concurrent.atomic.AtomicLong serial = new java.util.concurrent.atomic.AtomicLong();
         final java.util.concurrent.atomic.AtomicInteger jwksHits = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger clientCredentialHits = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger refreshHits = new java.util.concurrent.atomic.AtomicInteger();
         volatile long jwksDelayMs;
         volatile long tokenDelayMs;
         /** When set, a refresh_token request counts it down and waits for refreshRelease. */
@@ -1304,6 +1378,9 @@ class RelyingPartyTest {
             encryptTo = null;
             unsignedInner = false;
             userinfoJwt = false;
+            accessTokenLength = 0;
+            userinfoStatus = 0;
+            userinfoRequests.clear();
             asNonce = null;
             rsNonce = null;
             forceTokenType = null;

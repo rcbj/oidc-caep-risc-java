@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.oidc;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -9,9 +11,21 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** JSON objects keep the order they were written in. */
+/**
+ * JSON objects keep the order they were written in.
+ *
+ * Every document this library reads (tokens, SETs, provider, transmitter and
+ * token-endpoint answers, configuration) is nested at most {@link #MAX_DEPTH}
+ * deep; a deeper one is refused while it is parsed, so nothing later walks a
+ * structure deep enough to exhaust a thread's stack.
+ */
 public final class Jsons {
-    public static final ObjectMapper MAPPER = new ObjectMapper();
+    /** The deepest nesting of objects and arrays a document may have. */
+    public static final int MAX_DEPTH = 64;
+
+    public static final ObjectMapper MAPPER = new ObjectMapper(JsonFactory.builder()
+            .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(MAX_DEPTH).build())
+            .build());
     private static final TypeReference<Object> ANY = new TypeReference<>() {};
 
     private Jsons() {}

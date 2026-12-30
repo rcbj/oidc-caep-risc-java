@@ -147,12 +147,31 @@ class IdTokenAlgorithmsTest {
         return checks;
     }
 
+    @Test
+    void anIdTokenWithAB64HeaderMemberIsRefused() throws Exception {
+        for (String alg : List.of("ES256", "ML-DSA-44")) {
+            Signer signer = signer(alg);
+            for (Object value : new Object[] {true, false}) {
+                String token = idToken(alg, signer, Map.of("b64", value));
+                OidcError err = assertThrows(OidcError.class, () -> IdToken.validate(token, checks(alg, signer)), alg);
+                assertEquals("the ID token has a b64 header (RFC 7797), which this client refuses", err.getMessage(), alg);
+            }
+            // The same token without the member is accepted.
+            assertEquals("user-1", IdToken.validate(idToken(alg, signer), checks(alg, signer)).get("sub"), alg);
+        }
+    }
+
     private static String idToken(String alg, Signer signer) {
+        return idToken(alg, signer, Map.of());
+    }
+
+    private static String idToken(String alg, Signer signer, Map<String, Object> extraHeader) {
         long now = System.currentTimeMillis() / 1000;
         Map<String, Object> header = new LinkedHashMap<>();
         header.put("alg", alg);
         header.put("typ", "JWT");
         if (!alg.startsWith("HS")) header.put("kid", signer.jwk.get("kid"));
+        header.putAll(extraHeader);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("iss", "https://sts.example.test/realms/interop");
         payload.put("aud", "client-1");

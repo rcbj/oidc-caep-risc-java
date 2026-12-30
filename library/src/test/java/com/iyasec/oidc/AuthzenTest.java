@@ -168,7 +168,7 @@ class AuthzenTest {
         JsonNode session = caze.get("session");
         if (session == null || !session.isTextual()) return rp.decide(login, access);
         String id = "authzen-case-" + index;
-        rp.sessionStore().put(id, new SessionTokens(login.subject, "access-token", "Bearer", null, idTokenOf(login.claims),
+        rp.storeSession(id, new SessionTokens(login.subject, "access-token", "Bearer", null, idTokenOf(login.claims),
                 System.currentTimeMillis() + 3_600_000L, "openid"));
         if ("ended".equals(session.asText())) rp.removeSession(id);
         return rp.decideSession(id, access);

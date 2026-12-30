@@ -7,7 +7,7 @@
   <parent>
     <groupId>com.iyasec</groupId>
     <artifactId>oidc-caep-risc-build</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
   </parent>
   <artifactId>oidc-caep-risc-demo</artifactId>
   <name>oidc-caep-risc demo</name>
@@ -24,6 +24,19 @@
       <artifactId>iya-pep</artifactId>
       <version>0.1.0</version>
     </dependency>
+    <!-- Bouncy Castle's jars must all be one version: iya-pep 0.1.0 brings
+         bcpkix-jdk18on and bcutil-jdk18on 1.84, beside the library's
+         bcprov-jdk18on 1.87, so the demo names both at the library's version. -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpkix-jdk18on</artifactId>
+      <version>1.87</version>
+    </dependency>
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcutil-jdk18on</artifactId>
+      <version>1.87</version>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
@@ -32,6 +45,9 @@
     </dependency>
   </dependencies>
   <build>
+    <!-- No version in the jar's name, so the Dockerfile's COPY does not change
+         with the demo's version. -->
+    <finalName>${project.artifactId}</finalName>
     <plugins>
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>
@@ -39,7 +55,7 @@
       </plugin>
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.6.1</version>
+        <version>3.7.0</version>
         <configuration>
           <!-- TrustChainTest runs scripts/ and reads demo/oidc.json from the repository root. -->
           <workingDirectory>${project.basedir}/..</workingDirectory>

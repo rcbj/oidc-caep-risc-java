@@ -151,6 +151,7 @@ public final class Config {
         if (!signals) out.put("signals", Boolean.FALSE);
         if (ssf != null) out.put("ssf", ssf);
         if (doc.get("pep") != null) out.put("pep", doc.get("pep"));
+        out.put("tokenCache", tokenCache(doc.get("tokenCache")));
         return out;
     }
 
@@ -191,6 +192,7 @@ public final class Config {
             else out.put("decryptionKeys", keys);
         }
         out.put("allowCbcJwe", flag(given.get("allowCbcJwe"), "allowCbcJwe", false));
+        out.put("tokenCache", tokenCache(given.get("tokenCache")));
         String redirect = given.get("redirectUri") == null ? "" : String.valueOf(given.get("redirectUri")).trim();
         if (redirect.isEmpty()) throw new OidcError("config", "redirectUri is required");
         out.put("redirectUri", checkRedirect(redirect, "redirectUri"));
@@ -237,6 +239,25 @@ public final class Config {
         return number;
     }
 
+    /** The session token cache's lifetimes in seconds (docs/token-cache.md); 0 turns one off. */
+    static final int CACHE_IDLE_SEC = 86_400;
+    static final int CACHE_ABSOLUTE_SEC = 2_592_000;
+
+    private static Map<String, Object> tokenCache(Object raw) {
+        if (raw == null) raw = Map.of();
+        Map<String, Object> given = Jsons.map(raw);
+        if (given == null) throw new OidcError("config", "tokenCache must be an object");
+        for (String key : given.keySet()) {
+            if (!"idleTimeoutSec".equals(key) && !"absoluteLifetimeSec".equals(key)) {
+                throw new OidcError("config", "tokenCache has no setting " + key);
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("idleTimeoutSec", seconds(given.get("idleTimeoutSec"), "tokenCache.idleTimeoutSec", CACHE_IDLE_SEC));
+        out.put("absoluteLifetimeSec", seconds(given.get("absoluteLifetimeSec"), "tokenCache.absoluteLifetimeSec", CACHE_ABSOLUTE_SEC));
+        return out;
+    }
+
     private static boolean flag(Object raw, String name, boolean fallback) {
         if (raw == null) return fallback;
         if (raw instanceof Boolean value) return value;
@@ -268,7 +289,7 @@ public final class Config {
         return joined.isEmpty() ? null : joined;
     }
 
-    private static boolean signalsOn(Object value) {
+    static boolean signalsOn(Object value) {
         if (value == null || value == Boolean.TRUE) return true;
         if (value == Boolean.FALSE) return false;
         throw new OidcError("config", "signals must be true or false");

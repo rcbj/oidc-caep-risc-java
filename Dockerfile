@@ -3,7 +3,7 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.10.0-eclipse-temurin-27 AS test
+FROM maven:3.10.2-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code, which is Python.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -17,11 +17,13 @@ COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 COPY scripts scripts
 COPY demo/oidc.json demo/oidc.json
+# AlgorithmTableTest checks this page names the same provider as the algorithm table.
+COPY docs/algorithms.md docs/algorithms.md
 # The install script's own tests (scripts/test_*.py), with the HTTP layer stubbed.
 RUN python3 -B -m unittest discover -s scripts -p 'test_*.py'
 RUN mvn -B test
 
-FROM maven:3.10.0-eclipse-temurin-27 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
@@ -34,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl
 WORKDIR /app
 # The demo module's runnable jar (the demo, the library and its dependencies),
 # under the name the image has always run.
-COPY --from=build /src/demo/target/oidc-caep-risc-demo-0.2.0.jar /app/oidc-caep-risc.jar
+COPY --from=build /src/demo/target/oidc-caep-risc-demo.jar /app/oidc-caep-risc.jar
 COPY scripts scripts
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts
 # listener CA trust chain scripts/configure_iya_sts.py saved. The image trusts
