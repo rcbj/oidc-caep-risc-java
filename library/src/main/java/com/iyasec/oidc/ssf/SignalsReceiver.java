@@ -16,6 +16,7 @@ import com.iyasec.pep.key.SigningKey;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -59,7 +61,7 @@ public final class SignalsReceiver {
     private volatile List<Map<String, Object>> keys = List.of();
     private volatile long keysAt;
     private volatile boolean running;
-    private final List<String> ack = new ArrayList<>();
+    private final Set<String> ack = new LinkedHashSet<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Map<String, List<Consumer<Map<String, Object>>>> handlers = new ConcurrentHashMap<>();
     /** Held by start() and stop(), so two starts make one stream and one poll loop. */
@@ -91,8 +93,8 @@ public final class SignalsReceiver {
         this.eventsRequested = List.copyOf(events);
         this.endOn = List.copyOf(builder.endOn == null ? Events.DEFAULT_ENDING_EVENTS : builder.endOn);
         this.description = builder.description;
-        this.pollIntervalMs = builder.pollIntervalMs;
-        this.maxEvents = builder.maxEvents;
+        this.pollIntervalMs = checkedInterval(builder.pollIntervalMs);
+        this.maxEvents = checkedMaxEvents(builder.maxEvents);
         this.log = builder.log == null ? new PrintLog() : builder.log;
         java.util.function.LongSupplier clock = builder.clock == null ? System::currentTimeMillis : builder.clock;
         this.retries = new RevocationRetries(MAX_RETRIES, clock, this.log);
@@ -191,9 +193,18 @@ public final class SignalsReceiver {
         for (Map<String, Object> session : index.live()) subjectAdded(session);
         List<?> delivered = stream.get("events_delivered") instanceof List<?> items ? items : List.of();
         log.info("ssf: polling stream " + stream.get("stream_id") + " at " + delivery.get("endpoint_url") + ", delivering " + delivered.size() + " event type(s)");
-        loopThread = new Thread(this::loop, "ssf-poll");
-        loopThread.setDaemon(true);
-        loopThread.start();
+        try {
+            loopThread = threads.apply(this::loop, "ssf-poll");
+            loopThread.setDaemon(true);
+            loopThread.start();
+        } catch (Throwable err) {
+            // No loop runs: the receiver is not running.
+            running = false;
+            reportPep(EventStream.DOWN);
+            loopThread = null;
+            Caught.error(err);
+            throw err;
+        }
     }
 
     public void stop() {
@@ -214,25 +225,89 @@ public final class SignalsReceiver {
         }
     }
 
+    /**
+     * Whether the poll loop is running: true from {@link #start()} until {@link #stop()},
+     * an interrupt of the loop, or a {@link VirtualMachineError} in a poll.
+     *
+     * @return true while the receiver polls
+     */
+    public boolean isRunning() {
+        return running;
+    }
+
+    /** The smallest poll interval a receiver accepts, in milliseconds. */
+    public static final long MIN_POLL_INTERVAL_MS = 1;
+
+    /** The shortest pause after a failed poll, in milliseconds. */
+    static final long MIN_ERROR_BACKOFF_MS = 1000;
+
+    private static int checkedMaxEvents(int maxEvents) {
+        if (maxEvents < 1) throw new OidcError("config", "maxEvents is " + maxEvents + "; it must be at least 1");
+        return maxEvents;
+    }
+
+    /**
+     * Makes the receiver's threads: the loop ({@code ssf-poll}) and each poll ({@code ssf-poll-once}).
+     * Package-private so a test can make thread creation fail.
+     */
+    BiFunction<Runnable, String, Thread> threads = Thread::new;
+
+    private static long checkedInterval(long pollIntervalMs) {
+        if (pollIntervalMs < MIN_POLL_INTERVAL_MS) {
+            throw new OidcError("config", "pollIntervalMs is " + pollIntervalMs + "; it must be at least " + MIN_POLL_INTERVAL_MS);
+        }
+        return pollIntervalMs;
+    }
+
     public boolean pollOnce() {
         Inflight current;
         synchronized (lock) {
             if (inflight == null || inflight.done.isDone()) {
                 inflight = new Inflight();
                 Inflight mine = inflight;
-                Thread worker = new Thread(() -> {
-                    try {
-                        boolean more = pollNow();
-                        reportPep(pepStream);
-                        mine.done.complete(more);
-                    } catch (Throwable err) {
-                        Caught.error(err);
-                        reportPep(EventStream.DOWN);
-                        mine.done.completeExceptionally(err);
-                    }
-                }, "ssf-poll-once");
-                worker.setDaemon(true);
-                worker.start();
+                try {
+                    Thread worker = threads.apply(() -> {
+                        try {
+                            boolean more = pollNow();
+                            mine.done.complete(more);
+                            reportPep(pepStream);
+                        } catch (VirtualMachineError err) {
+                            // The receiver stops: running false, the stream down, then the
+                            // original error to every waiter and out of this thread.
+                            running = false;
+                            reportPep(EventStream.DOWN);
+                            mine.done.completeExceptionally(err);
+                            Caught.error(err);
+                            throw err;
+                        } catch (Throwable err) {
+                            // Anything else, a checked exception thrown sneakily included:
+                            // the waiters get it first, whatever reporting it does next.
+                            mine.done.completeExceptionally(err);
+                            Caught.error(err);
+                            reportPep(EventStream.DOWN);
+                        } finally {
+                            if (!mine.done.isDone()) mine.done.completeExceptionally(new OidcError("ssf", "the poll ended without an answer"));
+                        }
+                    }, "ssf-poll-once");
+                    worker.setDaemon(true);
+                    worker.start();
+                } catch (VirtualMachineError err) {
+                    // No worker runs this poll, and the receiver stops: running false, the
+                    // stream down, then the error to anyone who joined, and no poll in flight.
+                    running = false;
+                    reportPep(EventStream.DOWN);
+                    mine.done.completeExceptionally(err);
+                    inflight = null;
+                    Caught.error(err);
+                    throw err;
+                } catch (Throwable err) {
+                    // No worker runs this poll: nobody may wait on it.
+                    mine.done.completeExceptionally(err);
+                    inflight = null;
+                    reportPep(EventStream.DOWN);
+                    Caught.error(err);
+                    throw err;
+                }
             }
             current = inflight;
         }
@@ -248,23 +323,43 @@ public final class SignalsReceiver {
     }
 
     private void loop() {
-        while (running) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             long delay = pollIntervalMs;
             try {
                 if (pollOnce()) delay = 0;
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                // The one kind the loop does not survive: stop, say so, and let it through.
+                running = false;
+                reportPep(EventStream.DOWN);
+                Caught.error(err);
+                log.error("ssf: the poll loop stopped: " + err);
+                throw err;
+            } catch (Throwable err) {
+                // Any other failure, an Error from a handler included: back off and poll again.
                 Caught.warn(err);
                 log.warn("ssf: poll failed: " + err);
-                delay = Math.min(pollIntervalMs * 4, 60_000);
+                delay = Math.max(MIN_ERROR_BACKOFF_MS, Math.min(pollIntervalMs * 4, 60_000));
             }
             if (!running) return;
             if (delay <= 0) continue;
             try {
                 Thread.sleep(delay);
             } catch (InterruptedException err) {
+                Thread.currentThread().interrupt();
+                running = false;
+                reportPep(EventStream.DOWN);
                 Caught.warn(err);
                 return;
+            } catch (RuntimeException err) {
+                // Not reachable with a checked interval; still never let the sleep end the loop.
+                Caught.warn(err);
+                log.warn("ssf: the poll pause failed: " + err);
             }
+        }
+        // Left on an interrupt that arrived while a poll ran: the receiver stops the same way.
+        if (running) {
+            running = false;
+            reportPep(EventStream.DOWN);
         }
     }
 
@@ -284,15 +379,16 @@ public final class SignalsReceiver {
         body.put("returnImmediately", true);
         if (!pendingAck.isEmpty()) body.put("ack", pendingAck);
         if (!pendingErrs.isEmpty()) body.put("setErrs", pendingErrs);
-        Answer answer = call("POST", url, body);
+        Answer answer;
+        try {
+            answer = call("POST", url, body);
+        } catch (Throwable err) {
+            // The acknowledgements were not delivered: send them with the next poll.
+            restore(pendingAck, pendingErrs);
+            throw err;
+        }
         if (answer.status != 200) {
-            synchronized (ack) {
-                List<String> newer = new ArrayList<>(pendingAck);
-                newer.addAll(ack);
-                ack.clear();
-                ack.addAll(newer);
-                pendingErrs.forEach(errs::putIfAbsent);
-            }
+            restore(pendingAck, pendingErrs);
             throw new OidcError("ssf", "the poll answered " + answer.status + ": " + clip(answer.json));
         }
         Map<String, Object> payload = map(answer.json);
@@ -306,6 +402,7 @@ public final class SignalsReceiver {
                 handle(jti, String.valueOf(entry.getValue()));
                 synchronized (ack) {
                     ack.add(jti);
+                    errs.remove(jti);
                 }
                 progressed++;
                 forgetRedelivery(jti);
@@ -345,7 +442,9 @@ public final class SignalsReceiver {
                     // Neither acknowledged nor refused: the transmitter sends it again.
                     log.warn("ssf: SET " + jti + " is left for redelivery");
                 }
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.warn(err);
                 log.warn("ssf: SET " + jti + " refused: " + err);
                 String code = err instanceof OidcError oidc && "signature".equals(oidc.code) ? "invalid_key" : "invalid_request";
@@ -353,7 +452,7 @@ public final class SignalsReceiver {
                 problem.put("err", code);
                 problem.put("description", String.valueOf(err.getMessage() == null ? err : err.getMessage()));
                 synchronized (ack) {
-                    errs.put(jti, problem);
+                    if (!ack.contains(jti)) errs.put(jti, problem);
                 }
                 progressed++;
             }
@@ -362,6 +461,18 @@ public final class SignalsReceiver {
         // at once would fetch the same batch, so wait for the interval.
         if (!sets.isEmpty() && progressed == 0) return false;
         return payload.get("moreAvailable") == Boolean.TRUE;
+    }
+
+    private void restore(List<String> pendingAck, Map<String, Object> pendingErrs) {
+        synchronized (ack) {
+            Set<String> newer = new LinkedHashSet<>(pendingAck);
+            newer.addAll(ack);
+            ack.clear();
+            ack.addAll(newer);
+            pendingErrs.forEach((jti, problem) -> {
+                if (!ack.contains(jti)) errs.putIfAbsent(jti, problem);
+            });
+        }
     }
 
     private void handle(String jti, String token) {
@@ -414,7 +525,9 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.accept(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: onEndSessions threw for " + eventType + " (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                     event.put("ended", false);
@@ -443,7 +556,9 @@ public final class SignalsReceiver {
             for (Consumer<Map<String, Object>> handler : called) {
                 try {
                     handler.accept(event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: a handler for " + eventType + " threw (the SET's outcome does not depend on it, SET " + jti + "): " + err);
                 }
@@ -1041,8 +1156,22 @@ public final class SignalsReceiver {
         public Builder endOn(List<String> events) { this.endOn = events; return this; }
         public Builder sessionIndex(MemorySessionIndex index) { this.index = index; return this; }
         public Builder description(String description) { this.description = description; return this; }
-        public Builder pollIntervalMs(long pollIntervalMs) { this.pollIntervalMs = pollIntervalMs; return this; }
-        public Builder maxEvents(int maxEvents) { this.maxEvents = maxEvents; return this; }
+        /**
+         * The pause between polls, in milliseconds.
+         *
+         * @param pollIntervalMs at least {@link SignalsReceiver#MIN_POLL_INTERVAL_MS}
+         * @return this builder
+         * @throws OidcError ({@code config}) for a smaller value
+         */
+        public Builder pollIntervalMs(long pollIntervalMs) { this.pollIntervalMs = checkedInterval(pollIntervalMs); return this; }
+        /**
+         * The most SETs one poll asks for.
+         *
+         * @param maxEvents at least 1
+         * @return this builder
+         * @throws OidcError ({@code config}) for a smaller value
+         */
+        public Builder maxEvents(int maxEvents) { this.maxEvents = checkedMaxEvents(maxEvents); return this; }
         public Builder log(Log log) { this.log = log; return this; }
         /** For tests: the clock, in epoch milliseconds, the redelivery limit and the retry list are measured with; the system clock by default. */
         Builder clock(java.util.function.LongSupplier millis) { this.clock = millis; return this; }
