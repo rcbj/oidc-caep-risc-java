@@ -510,9 +510,16 @@ public final class RelyingParty {
             listed = listed == null ? read : listed && read;
         }
 
-        /** The listing it was missing has now been read and taken into it. */
-        synchronized void markListed() {
-            listed = Boolean.TRUE;
+        /** Becomes the capture {@code other} holds, as a complete one. */
+        void completeFrom(UnreadableSessions other) {
+            Map<String, String> next = other.snapshot();
+            synchronized (this) {
+                markers.clear();
+                next.forEach((slot, marker) -> {
+                    if (markers.size() < MAX) markers.put(slot, marker);
+                });
+                listed = Boolean.TRUE;
+            }
         }
 
         /**
@@ -570,28 +577,31 @@ public final class RelyingParty {
      *     bound, the sessions captured at its first failure: only those
      *     sign-ins (the same marker) are removed among the ones that still
      *     cannot be opened, and a newer sign-in is kept. A capture taken
-     *     while the lists could not be read is completed by the first
-     *     listing that can be (it is changed in place); until then the
-     *     call fails.
+     *     while the lists could not be read deletes nothing unread; it is
+     *     replaced by the first attempt that reads and fills every listing
+     *     (it is changed in place), and until then the call fails.
      * @param unreadable where the sessions that could not be opened are
      *     recorded, or null
      * @return how many cached sessions were removed
      */
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
             UnreadableSessions captured, UnreadableSessions unreadable) {
-        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, captured, unreadable, null);
+        return revokeCachedSessions(subject, sid, email, createdAtOrBefore, captured, unreadable, null, null);
     }
 
     /**
-     * The pass underneath. With {@code listingsRead} null, a capture that
-     * was missing its listing is marked complete in this pass once every
-     * list it read could be read and filled. With a holder, the caller is
-     * doing several passes over one capture: this pass only fills it and
-     * clears {@code listingsRead[0]} when it could not read or fill a list,
-     * and the caller marks the capture once every pass has read its lists.
+     * The pass underneath. A capture that is not complete deletes nothing
+     * this process cannot open: the pass takes a fresh capture of what is
+     * unreadable now, and only a fresh capture whose every listing was read
+     * and filled becomes the capture, after which deleting starts. With
+     * {@code fresh} null, this pass takes its own and completes the capture
+     * itself. With a holder, the caller is doing several passes: this pass
+     * fills {@code fresh} and clears {@code listingsRead[0]} when it could
+     * not read or fill a list, and the caller completes the capture once
+     * every pass has read its lists.
      */
     private int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
-            UnreadableSessions captured, UnreadableSessions unreadable, boolean[] listingsRead) {
+            UnreadableSessions captured, UnreadableSessions unreadable, UnreadableSessions fresh, boolean[] listingsRead) {
         SessionCache cache = sessions;
         java.util.Set<String> slots = new java.util.LinkedHashSet<>();
         // One pass goes on past whatever it cannot read or remove now, and
@@ -616,25 +626,29 @@ public final class RelyingParty {
         // Past the bound, a capture taken while the lists could not be read
         // holds nothing: the first listing that can be read becomes it.
         boolean filled = listRead;
-        if (captured != null && !captured.listed() && listRead) {
-            for (String slot : slots) {
-                try {
-                    String marker = cache.unreadableMarker(slot);
-                    if (marker != null) captured.put(slot, marker);
-                } catch (RuntimeException err) {
-                    // Not known whether it is one to capture: the listing
-                    // is not complete, and is read again next time.
-                    Caught.warn(err);
-                    filled = false;
-                    if (failure[0] == null) failure[0] = err;
+        if (captured != null && !captured.listed()) {
+            UnreadableSessions taking = fresh != null ? fresh : new UnreadableSessions();
+            if (listRead) {
+                for (String slot : slots) {
+                    try {
+                        String marker = cache.unreadableMarker(slot);
+                        if (marker != null) taking.put(slot, marker);
+                    } catch (RuntimeException err) {
+                        // Not known whether it is one to capture: the listing
+                        // is not complete, and is read again next time.
+                        Caught.warn(err);
+                        filled = false;
+                        if (failure[0] == null) failure[0] = err;
+                    }
                 }
             }
-            if (filled && listingsRead == null) captured.markListed();
+            if (fresh == null && filled) captured.completeFrom(taking);
         }
         if (listingsRead != null && !filled) listingsRead[0] = false;
         // Past the bound, the sign-ins captured at the first failure are
-        // tried even when the list that named them cannot be read now.
-        Map<String, String> seen = captured == null ? null : captured.snapshot();
+        // tried even when the list that named them cannot be read now. A
+        // capture that is not complete deletes nothing unread.
+        Map<String, String> seen = captured == null ? null : captured.listed() ? captured.snapshot() : Map.of();
         if (seen != null) slots.addAll(seen.keySet());
         int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure);
         if (failure[0] != null) {
@@ -658,8 +672,8 @@ public final class RelyingParty {
         SessionCache cache = sessions;
         RuntimeException[] failure = {null};
         java.util.Set<String> slots = java.util.Set.of(cache.sessionSlot(sessionId));
-        int removed = revokeSlots(cache, slots, createdAtOrBefore, captured == null ? null : captured.snapshot(),
-                captured != null && captured.listed(), unreadable, failure);
+        Map<String, String> seen = captured == null ? null : captured.listed() ? captured.snapshot() : Map.of();
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure);
         if (failure[0] != null) throw new OidcError("session", "the cached session could not be removed now; try again", failure[0]);
         return removed > 0;
     }
@@ -726,6 +740,7 @@ public final class RelyingParty {
         // One capture covers every pass below: it is complete only when the
         // provider session's listing and every owner's lists were read.
         boolean[] listingsRead = {true};
+        UnreadableSessions fresh = captured != null && !captured.listed() ? new UnreadableSessions() : null;
         try {
             for (String slot : cache.indexed(SessionCache.NS_SID, sid)) {
                 try {
@@ -754,16 +769,17 @@ public final class RelyingParty {
         for (String owner : passes) {
             try {
                 removed += revokeCachedSessions(owner, first ? sid : null, null, createdAtOrBefore, captured, unreadable,
-                        listingsRead);
+                        fresh, listingsRead);
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (failure == null) failure = err;
             }
             first = false;
         }
-        // Every listing was read and filled: the capture is complete, and
-        // the next try decides by it (what it does not hold is newer).
-        if (captured != null && !captured.listed() && listingsRead[0]) captured.markListed();
+        // Every listing was read and filled: this attempt's capture becomes
+        // the capture, and the next try decides by it (what it does not
+        // hold is newer). Until then nothing unread is deleted.
+        if (fresh != null && listingsRead[0]) captured.completeFrom(fresh);
         if (failure != null) {
             throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
                     failure);

@@ -1077,7 +1077,91 @@ class TokenCacheTest {
         signInAs(mid, "bo^V", "bo-3");
         worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
         assertTrue(captured.listed(), "every listing read: complete");
-        assertNull(web.sessionTokens("bo-2"), "captured at the first listing that could be read");
+        assertNotNull(web.sessionTokens("bo-2"), "the attempt that completes the capture deletes nothing unread");
+        worker.revokeCachedSessionsOfOwners("sid-S", List.of("bo"), Long.MAX_VALUE, captured, null);
+        assertNull(web.sessionTokens("bo-2"), "captured at the first attempt that read every listing");
+    }
+
+    /**
+     * While a capture is not complete, a retry past the bound deletes
+     * nothing unread: an owner who signs in again between two retries,
+     * while another owner still cannot be found, keeps that sign-in.
+     */
+    @Test
+    void aSignInBetweenRetriesSurvivesWhileTheCaptureIsNotComplete() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        // cy's session in S cannot be opened by the worker, so cy cannot be
+        // found as an owner; dee's can, and seals S's list under v1.
+        signInAs(web, "cy^S", "cy-1");
+        signInAs(mid, "dee^S", "dee-1");
+        long bound = System.currentTimeMillis();
+        Thread.sleep(5);
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        captured.noteListing(false);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("dee"), bound, captured, null));
+        assertNull(web.sessionTokens("dee-1"), "what can be opened goes");
+        assertNotNull(web.sessionTokens("cy-1"));
+        assertFalse(captured.listed());
+        assertEquals(0, captured.size(), "an incomplete attempt does not become the capture");
+        // dee signs in again (sealed where the worker cannot open it), then
+        // once more under v1, which leaves dee's list readable; dee is an
+        // owner the receiver's own index knows.
+        signInAs(web, "dee^W", "dee-2");
+        signInAs(mid, "dee^X", "dee-3");
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("dee"), bound, captured, null));
+        assertNotNull(web.sessionTokens("dee-2"), "a sign-in between two retries survives");
+        assertNotNull(web.sessionTokens("dee-3"), "signed in after the bound");
+        assertNotNull(web.sessionTokens("cy-1"), "nothing unread is deleted while the capture is not complete");
+        assertEquals(0, captured.size());
+    }
+
+    /** An email is matched only when verified, in the receiver's own index as in the store's. */
+    @Test
+    void anEmailIsMatchedOnlyWhenVerified() throws Exception {
+        String issuer = SignalsReceiverTest.stub.base;
+        RelyingParty rp = RelyingParty.create(RelyingPartyTest.config());
+        RelyingParty.Login unverified = signInAs(rp, "unverified-uma", "uma-1");
+        RelyingParty.Login verified = signInAs(rp, "vera", "vera-1");
+        List<String> ended = new java.util.concurrent.CopyOnWriteArrayList<>();
+        MemorySessionIndex index = new MemorySessionIndex();
+        SignalsReceiver receiver = SignalsReceiver.builder(issuer, (ids, event) -> ended.addAll(ids))
+                .headers(() -> Map.of("authorization", "Bearer app-token"))
+                .sessionIndex(index)
+                .endOn(List.of(Events.EVENT.get("credentialChange")))
+                .pollIntervalMs(60_000)
+                .log(SignalsReceiverTest.quiet())
+                .build();
+        receiver.track(MemorySessionIndex.trackedFromLogin("uma-1", unverified, null));
+        receiver.track(MemorySessionIndex.trackedFromLogin("vera-1", verified, null));
+        Map<String, Object> said = new java.util.LinkedHashMap<>();
+        said.put("localId", "said-1");
+        said.put("person", "urn:uuid:said");
+        said.put("email", "said@example.com");
+        said.put("emailVerified", false);
+        receiver.track(said);
+        assertEquals(List.of(), index.byEmail("unverified-uma@example.com"), "an unverified email is not listed");
+        assertEquals(List.of(), index.byEmail("said@example.com"), "nor one the application says is not verified");
+        assertEquals(List.of("vera-1"), index.byEmail("vera@example.com"));
+        receiver.start();
+        receiver.stop();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        synchronized (SignalsReceiverTest.stub.queue) {
+            SignalsReceiverTest.stub.queue.clear();
+        }
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "email", "email", "unverified-uma@example.com"), null, SignalsReceiverTest.signing, null, null);
+        SignalsReceiverTest.deliver(Events.EVENT.get("credentialChange"),
+                Map.of("format", "email", "email", "vera@example.com"), null, SignalsReceiverTest.signing, null, null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of("vera-1"), ended, "only the verified email is matched");
     }
 
     /** A capture whose fill hit a store failure is not complete, and a first failure that hit one is not a read listing. */
