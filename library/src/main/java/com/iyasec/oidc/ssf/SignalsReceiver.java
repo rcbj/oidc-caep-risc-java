@@ -666,7 +666,12 @@ public final class SignalsReceiver {
         long now = retries.now();
         synchronized (redeliveries) {
             if (evictedRedeliveries.remove(jti)) return now;
-            if (!redeliveries.containsKey(jti)) firstUnapplied.put(jti, List.copyOf(unapplied));
+            // The capture is the first failure's, unless that one could not
+            // read the lists: then the first delivery that could takes its place.
+            List<RevocationRetries.Retry> before = firstUnapplied.get(jti);
+            if (!redeliveries.containsKey(jti) || (before != null && !allListed(before) && allListed(unapplied))) {
+                firstUnapplied.put(jti, List.copyOf(unapplied));
+            }
             long[] seen = redeliveries.computeIfAbsent(jti, key -> new long[] {0, now});
             seen[0]++;
             List<RevocationRetries.Retry> first = firstUnapplied.get(jti);
@@ -686,6 +691,13 @@ public final class SignalsReceiver {
             boolean old = iatMs >= 0 && now - iatMs > MAX_REDELIVERY_AGE_MS;
             return old || now - seen[1] >= MAX_REDELIVERY_AGE_MS ? seen[1] : -1;
         }
+    }
+
+    private static boolean allListed(List<RevocationRetries.Retry> unapplied) {
+        for (RevocationRetries.Retry retry : unapplied) {
+            if (retry.captured() == null || !retry.captured().listed()) return false;
+        }
+        return true;
     }
 
     private void forgetRedelivery(String jti) {

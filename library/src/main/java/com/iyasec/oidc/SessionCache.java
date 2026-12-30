@@ -241,15 +241,15 @@ final class SessionCache {
      * <li>past the bound is removed only when {@code captured} holds this
      * slot with the same marker (the sign-in seen at the first failure),
      * by compare-and-set; a different marker is a newer sign-in and is
-     * kept; a slot not captured at all is kept and is
-     * {@link Revoked#UNREADABLE} unless it was listed after the bound.
+     * kept. A slot not captured at all is a newer sign-in, and kept, when
+     * the capture was taken from a listing that could be read
+     * ({@code captureListed}); otherwise it is kept and is
+     * {@link Revoked#UNREADABLE}, so the revocation waits until a listing
+     * can be read.
      * </ul>
-     *
-     * @param listedAt when the slot was listed under the name followed, or
-     *     {@link Long#MIN_VALUE} when not known
      */
     Revoked revokeSlot(String slot, long createdAtOrBefore, Map<String, String> captured, Map<String, String> unreadable,
-            long listedAt) {
+            boolean captureListed) {
         for (int attempt = 0; attempt < 2; attempt++) {
             SessionTokens stored = store.get(slot);
             if (stored == null) return Revoked.ABSENT;
@@ -272,7 +272,7 @@ final class SessionCache {
                     continue;
                 }
                 if (seen != null) return Revoked.KEPT;
-                return listedAt != Long.MIN_VALUE && listedAt > createdAtOrBefore ? Revoked.KEPT : Revoked.UNREADABLE;
+                return captureListed ? Revoked.KEPT : Revoked.UNREADABLE;
             }
             if (tokens != null && tokens.createdAt() > 0 && tokens.createdAt() > createdAtOrBefore) return Revoked.KEPT;
             if (store.compareAndSet(slot, stored, null)) {
@@ -281,6 +281,22 @@ final class SessionCache {
             }
         }
         return Revoked.KEPT;
+    }
+
+    /**
+     * The marker of the session in a slot when this process cannot open
+     * it, else null (nothing there, or it opens).
+     */
+    String unreadableMarker(String slot) {
+        SessionTokens stored = store.get(slot);
+        if (stored == null) return null;
+        try {
+            decode(slot, stored, new LinkedHashMap<>());
+            return null;
+        } catch (CacheSeal.KeyUnavailable unavailable) {
+            Caught.warn(unavailable);
+            return markerOf(stored);
+        }
     }
 
     /**

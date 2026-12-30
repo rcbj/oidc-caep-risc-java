@@ -1000,6 +1000,45 @@ class TokenCacheTest {
         assertNotNull(web.sessionTokens("lou-3"));
     }
 
+    /**
+     * When the person's list could not be read at the first failure,
+     * nothing was captured: past the bound the revocation waits until a
+     * listing can be read, that listing becomes the capture, and a session
+     * listed after it is kept.
+     */
+    @Test
+    void aCaptureTakenWhileTheListCouldNotBeReadIsTakenFromTheFirstListingThatCan() throws Exception {
+        AppStore store = new AppStore();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v2", filled((byte) 9));
+        CacheKeyProvider rolling = CacheKeyProvider.of(Map.of("v1", filled((byte) 1), "v2", filled((byte) 2)), "v1", filled((byte) 9));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("v1", filled((byte) 1)), "v1", filled((byte) 9));
+        RelyingParty web = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rotated);
+        RelyingParty mid = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, rolling);
+        RelyingParty worker = RelyingParty.create(RelyingPartyTest.config()).sessionStore(store, behind);
+        signInAs(web, "nia~1", "nia-1");
+        RelyingParty.UnreadableSessions captured = new RelyingParty.UnreadableSessions();
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessions("nia", null, null, Long.MAX_VALUE, null, captured));
+        assertEquals(0, captured.size(), "the list could not be read: nothing captured");
+        assertFalse(captured.listed());
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessions("nia", null, null, Long.MAX_VALUE, captured, null),
+                "past the bound it waits while the list cannot be read");
+        assertNotNull(web.sessionTokens("nia-1"));
+        long bound = System.currentTimeMillis() - 1;
+        // nia-2's sign-in seals the list under v1 again.
+        signInAs(mid, "nia~2", "nia-2");
+        assertEquals(1, worker.revokeCachedSessions("nia", null, null, bound, captured, null),
+                "the first listing that can be read becomes the capture");
+        assertTrue(captured.listed());
+        assertNull(web.sessionTokens("nia-1"));
+        assertNotNull(web.sessionTokens("nia-2"), "signed in after the bound");
+        signInAs(web, "nia~3", "nia-3");
+        signInAs(mid, "nia~4", "nia-4");
+        assertEquals(0, worker.revokeCachedSessions("nia", null, null, bound, captured, null),
+                "listed after the capture: a newer sign-in, kept, and no failure");
+        assertNotNull(web.sessionTokens("nia-3"));
+        assertNotNull(web.sessionTokens("nia-4"));
+    }
+
     /** A revocation applied after its bound leaves an owner's sign-in after the bound. */
     @Test
     void anOwnersSignInAfterTheBoundSurvivesALateRevocation() throws Exception {

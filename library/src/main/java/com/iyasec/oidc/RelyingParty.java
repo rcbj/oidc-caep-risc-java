@@ -501,8 +501,28 @@ public final class RelyingParty {
         /** The most entries one capture holds. */
         public static final int MAX = 1024;
         private final Map<String, String> markers = new LinkedHashMap<>();
+        /** Whether every listing it was taken from could be read; null until one was tried. */
+        private Boolean listed;
 
         public UnreadableSessions() {}
+
+        synchronized void noteListing(boolean read) {
+            listed = listed == null ? read : listed && read;
+        }
+
+        /**
+         * Whether it was taken from listings that could all be read: then a
+         * session it does not hold was signed in after it. When not, a
+         * revocation past its bound waits until a listing can be read, and
+         * that listing becomes the capture.
+         */
+        public synchronized boolean listed() {
+            return Boolean.TRUE.equals(listed);
+        }
+
+        private synchronized Boolean listedState() {
+            return listed;
+        }
 
         synchronized void put(String slot, String marker) {
             if (markers.containsKey(slot) || markers.size() < MAX) markers.put(slot, marker);
@@ -522,6 +542,10 @@ public final class RelyingParty {
             UnreadableSessions out = new UnreadableSessions();
             if (b != null) b.snapshot().forEach(out::put);
             if (a != null) a.snapshot().forEach(out::put);
+            Boolean la = a == null ? null : a.listedState();
+            Boolean lb = b == null ? null : b.listedState();
+            if (la != null) out.noteListing(la);
+            if (lb != null) out.noteListing(lb);
             return out;
         }
 
@@ -540,7 +564,10 @@ public final class RelyingParty {
      *     call fails at the end, so the revocation is tried again. Past the
      *     bound, the sessions captured at its first failure: only those
      *     sign-ins (the same marker) are removed among the ones that still
-     *     cannot be opened, and a newer sign-in is kept.
+     *     cannot be opened, and a newer sign-in is kept. A capture taken
+     *     while the lists could not be read is completed by the first
+     *     listing that can be (it is changed in place); until then the
+     *     call fails.
      * @param unreadable where the sessions that could not be opened are
      *     recorded, or null
      * @return how many cached sessions were removed
@@ -548,30 +575,45 @@ public final class RelyingParty {
     public int revokeCachedSessions(String subject, String sid, String email, long createdAtOrBefore,
             UnreadableSessions captured, UnreadableSessions unreadable) {
         SessionCache cache = sessions;
-        Map<String, Long> slots = new LinkedHashMap<>();
+        java.util.Set<String> slots = new java.util.LinkedHashSet<>();
         // One pass goes on past whatever it cannot read or remove now, and
         // fails once at the end: what could be removed is, and a retry
         // finds the rest still listed.
         RuntimeException[] failure = {null};
+        boolean listRead = true;
         List<String[]> lists = new ArrayList<>();
         if (text(sid)) lists.add(new String[] {SessionCache.NS_SID, sid});
         if (text(subject)) lists.add(new String[] {SessionCache.NS_SUBJECT, subject});
         else if (text(email)) lists.add(new String[] {SessionCache.NS_EMAIL, email.toLowerCase(java.util.Locale.ROOT)});
         for (String[] list : lists) {
             try {
-                for (SessionCache.Listed one : cache.indexedListed(list[0], list[1])) {
-                    slots.merge(one.slot(), one.listedAt(), Long::min);
-                }
+                slots.addAll(cache.indexed(list[0], list[1]));
             } catch (RuntimeException err) {
                 Caught.warn(err);
+                listRead = false;
                 if (failure[0] == null) failure[0] = err;
             }
+        }
+        if (unreadable != null) unreadable.noteListing(listRead);
+        // Past the bound, a capture taken while the lists could not be read
+        // holds nothing: the first listing that can be read becomes it.
+        if (captured != null && !captured.listed() && listRead) {
+            for (String slot : slots) {
+                try {
+                    String marker = cache.unreadableMarker(slot);
+                    if (marker != null) captured.put(slot, marker);
+                } catch (RuntimeException err) {
+                    Caught.warn(err);
+                    if (failure[0] == null) failure[0] = err;
+                }
+            }
+            captured.noteListing(true);
         }
         // Past the bound, the sign-ins captured at the first failure are
         // tried even when the list that named them cannot be read now.
         Map<String, String> seen = captured == null ? null : captured.snapshot();
-        if (seen != null) for (String slot : seen.keySet()) slots.putIfAbsent(slot, Long.MIN_VALUE);
-        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, unreadable, failure);
+        if (seen != null) slots.addAll(seen.keySet());
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, seen, captured != null && captured.listed(), unreadable, failure);
         if (failure[0] != null) {
             throw new OidcError("session", "some cached sessions could not be removed now (" + removed + " were); try again",
                     failure[0]);
@@ -592,23 +634,22 @@ public final class RelyingParty {
         if (!text(sessionId)) return false;
         SessionCache cache = sessions;
         RuntimeException[] failure = {null};
-        Map<String, Long> slots = new LinkedHashMap<>();
-        slots.put(cache.sessionSlot(sessionId), Long.MIN_VALUE);
-        int removed = revokeSlots(cache, slots, createdAtOrBefore, captured == null ? null : captured.snapshot(), unreadable,
-                failure);
+        java.util.Set<String> slots = java.util.Set.of(cache.sessionSlot(sessionId));
+        int removed = revokeSlots(cache, slots, createdAtOrBefore, captured == null ? null : captured.snapshot(),
+                captured != null && captured.listed(), unreadable, failure);
         if (failure[0] != null) throw new OidcError("session", "the cached session could not be removed now; try again", failure[0]);
         return removed > 0;
     }
 
-    private static int revokeSlots(SessionCache cache, Map<String, Long> slots, long createdAtOrBefore, Map<String, String> captured,
-            UnreadableSessions unreadable, RuntimeException[] failure) {
+    private static int revokeSlots(SessionCache cache, java.util.Set<String> slots, long createdAtOrBefore, Map<String, String> captured,
+            boolean captureListed, UnreadableSessions unreadable, RuntimeException[] failure) {
         int removed = 0;
         Map<String, String> found = new LinkedHashMap<>();
         // Each goes out of every list it is in (its sid and email lists as
         // well as the one it was found through), so dead slots do not pile up.
-        for (Map.Entry<String, Long> slot : slots.entrySet()) {
+        for (String slot : slots) {
             try {
-                SessionCache.Revoked done = cache.revokeSlot(slot.getKey(), createdAtOrBefore, captured, found, slot.getValue());
+                SessionCache.Revoked done = cache.revokeSlot(slot, createdAtOrBefore, captured, found, captureListed);
                 if (done == SessionCache.Revoked.REMOVED) removed++;
                 if (done == SessionCache.Revoked.UNREADABLE && failure[0] == null) {
                     failure[0] = new OidcError("session", "a cached session cannot be opened by this process yet");
@@ -665,6 +706,7 @@ public final class RelyingParty {
             }
         } catch (RuntimeException err) {
             Caught.warn(err);
+            if (unreadable != null) unreadable.noteListing(false);
             if (failure == null) failure = err;
         }
         int removed = 0;
