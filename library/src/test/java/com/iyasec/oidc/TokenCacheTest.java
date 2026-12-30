@@ -1118,8 +1118,10 @@ class TokenCacheTest {
         // once more under v1, which leaves dee's list readable.
         signInAs(web, "dee^W", "dee-2");
         signInAs(mid, "dee^X", "dee-3");
-        worker.revokeCachedSessionsOfOwners("sid-S", List.of("dee"), bound, captured, null);
+        assertThrows(OidcError.class, () -> worker.revokeCachedSessionsOfOwners("sid-S", List.of("dee"), bound, captured, null),
+                "pending until cy's owner is found");
         assertNull(web.sessionTokens("cy-1"), "removed on the try after the capture completed");
+        assertTrue(captured.ownersUnresolved(), "kept to find cy's owner later");
         assertNotNull(web.sessionTokens("dee-2"), "a sign-in between the two tries survives");
         assertNotNull(web.sessionTokens("dee-3"), "signed in after the bound");
     }
